@@ -620,8 +620,9 @@ app.get("/dashboard", (req, res) => {
 
         const select = document.getElementById("mediaSelect");
         const listEl = document.getElementById("mediaList");
-        const items = media.media || [];
-        select.innerHTML = items.map((m) => `<option value="${m.id}">${m.label} (${m.type})</option>`).join("");
+        const items = media.media || []
+        select.innerHTML = items.map((m) => '<option value="' + m.id + '">' + m.label + ' (' + m.type + ')</option>').join('');
+
         listEl.innerHTML = items.length
           ? items.map((m) => `<div class="log-item"><strong>${m.label}</strong> [${m.type}]<div class="log-time">${m.ref}</div></div>`).join("")
           : `<div class="log-time">No media saved yet.</div>`;
