@@ -1,66 +1,78 @@
 const express = require("express");
+const os = require("os");
 const app = express();
 
-app.use(express.json({ limit: "10mb" }));
-app.use(express.urlencoded({ extended: true, limit: "10mb" }));
+app.use(express.json({ limit: "15mb" }));
+app.use(express.urlencoded({ extended: true, limit: "15mb" }));
 
 const PORT = process.env.PORT || 3000;
+const startedAt = Date.now();
 const GRAPH_VERSION = process.env.GRAPH_VERSION || "v21.0";
 const PHONE_NUMBER_ID = process.env.PHONE_NUMBER_ID || "1571288479391114";
 const WHATSAPP_TOKEN = process.env.WHATSAPP_TOKEN || process.env.ACCESS_TOKEN || "";
 const VERIFY_TOKEN = process.env.VERIFY_TOKEN || "aashiq_verify_token";
 
-// In-memory state for campaigns & logs
 const state = {
   running: false,
   paused: false,
   stopRequested: false,
-  currentJob: null,
   stats: {
-    sent: 0,
+    msgSent: 0,
+    imgSent: 0,
     failed: 0,
     queued: 0,
   },
+  sessions: [
+    { id: "Aashiq_Main", label: "Aashiq", phone: "917084856843", status: "CLOUD_READY" },
+  ],
+  tasks: [],
   mediaList: [],
   logs: [],
+  pairing: {
+    sessionName: "",
+    phone: "",
+    status: "CLOUD_API_ONLY",
+    updatedAt: null,
+  },
 };
 
-function addLog(level, message, meta = null) {
-  const entry = {
+function addLog(level, message) {
+  state.logs.unshift({
     id: Date.now() + "-" + Math.random().toString(36).slice(2, 7),
     time: new Date().toISOString(),
     level,
     message,
-    meta,
-  };
-  state.logs.unshift(entry);
-  if (state.logs.length > 300) state.logs.pop();
-  console.log(`[${level.toUpperCase()}] ${message}`);
-}
-
-function sleep(ms) {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+  });
+  if (state.logs.length > 400) state.logs.pop();
+  console.log("[" + level.toUpperCase() + "] " + message);
 }
 
 function normalizePhone(raw) {
   return String(raw || "").replace(/[^\d]/g, "");
 }
 
-async function sendWhatsAppText(to, body) {
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function formatUptime(ms) {
+  const sec = Math.floor(ms / 1000);
+  const h = String(Math.floor(sec / 3600)).padStart(2, "0");
+  const m = String(Math.floor((sec % 3600) / 60)).padStart(2, "0");
+  const s = String(sec % 60).padStart(2, "0");
+  return h + ":" + m + ":" + s;
+}
+
+async function sendCloudText(to, body) {
   const cleanTo = normalizePhone(to);
-  if (!cleanTo) {
-    throw new Error("Invalid recipient phone number");
-  }
+  if (!cleanTo) throw new Error("Invalid phone number");
+  if (!WHATSAPP_TOKEN) throw new Error("WHATSAPP_TOKEN / ACCESS_TOKEN missing");
 
-  if (!WHATSAPP_TOKEN) {
-    throw new Error("WHATSAPP_TOKEN / ACCESS_TOKEN env var is missing");
-  }
-
-  const url = `https://graph.facebook.com/${GRAPH_VERSION}/${PHONE_NUMBER_ID}/messages`;
+  const url = "https://graph.facebook.com/" + GRAPH_VERSION + "/" + PHONE_NUMBER_ID + "/messages";
   const res = await fetch(url, {
     method: "POST",
     headers: {
-      Authorization: `Bearer ${WHATSAPP_TOKEN}`,
+      Authorization: "Bearer " + WHATSAPP_TOKEN,
       "Content-Type": "application/json",
     },
     body: JSON.stringify({
@@ -68,37 +80,29 @@ async function sendWhatsAppText(to, body) {
       recipient_type: "individual",
       to: cleanTo,
       type: "text",
-      text: {
-        preview_url: false,
-        body: String(body),
-      },
+      text: { preview_url: false, body: String(body) },
     }),
   });
-
   const data = await res.json().catch(() => ({}));
-  if (!res.ok) {
-    const errMsg =
-      data?.error?.message || `Graph API HTTP ${res.status}`;
-    throw new Error(errMsg);
-  }
+  if (!res.ok) throw new Error(data?.error?.message || "Graph API HTTP " + res.status);
   return data;
 }
 
-async function sendWhatsAppMedia(to, mediaType, mediaUrlOrId, caption = "") {
+async function sendCloudMedia(to, mediaType, ref, caption) {
   const cleanTo = normalizePhone(to);
-  if (!cleanTo) throw new Error("Invalid recipient phone number");
-  if (!WHATSAPP_TOKEN) throw new Error("WHATSAPP_TOKEN / ACCESS_TOKEN env var is missing");
+  if (!cleanTo) throw new Error("Invalid phone number");
+  if (!WHATSAPP_TOKEN) throw new Error("WHATSAPP_TOKEN / ACCESS_TOKEN missing");
 
-  const isUrl = /^https?:\/\//i.test(mediaUrlOrId);
-  const mediaPayload = isUrl
-    ? { link: mediaUrlOrId, ...(caption ? { caption } : {}) }
-    : { id: mediaUrlOrId, ...(caption ? { caption } : {}) };
+  const isUrl = /^https?:\/\//i.test(ref);
+  const payload = isUrl
+    ? { link: ref, ...(caption ? { caption } : {}) }
+    : { id: ref, ...(caption ? { caption } : {}) };
 
-  const url = `https://graph.facebook.com/${GRAPH_VERSION}/${PHONE_NUMBER_ID}/messages`;
+  const url = "https://graph.facebook.com/" + GRAPH_VERSION + "/" + PHONE_NUMBER_ID + "/messages";
   const res = await fetch(url, {
     method: "POST",
     headers: {
-      Authorization: `Bearer ${WHATSAPP_TOKEN}`,
+      Authorization: "Bearer " + WHATSAPP_TOKEN,
       "Content-Type": "application/json",
     },
     body: JSON.stringify({
@@ -106,18 +110,14 @@ async function sendWhatsAppMedia(to, mediaType, mediaUrlOrId, caption = "") {
       recipient_type: "individual",
       to: cleanTo,
       type: mediaType,
-      [mediaType]: mediaPayload,
+      [mediaType]: payload,
     }),
   });
-
   const data = await res.json().catch(() => ({}));
-  if (!res.ok) {
-    throw new Error(data?.error?.message || `Graph API HTTP ${res.status}`);
-  }
+  if (!res.ok) throw new Error(data?.error?.message || "Graph API HTTP " + res.status);
   return data;
 }
 
-// Health check (root)
 app.get("/", (req, res) => {
   res.json({
     ok: true,
@@ -128,42 +128,182 @@ app.get("/", (req, res) => {
   });
 });
 
-// Meta Webhook verification
 app.get("/webhook", (req, res) => {
-  const mode = req.query["hub.mode"];
-  const token = req.query["hub.verify_token"];
-  const challenge = req.query["hub.challenge"];
-
-  if (mode === "subscribe" && token === VERIFY_TOKEN) {
-    addLog("info", "Webhook verified by Meta");
-    return res.status(200).send(challenge);
+  if (req.query["hub.mode"] === "subscribe" && req.query["hub.verify_token"] === VERIFY_TOKEN) {
+    return res.status(200).send(req.query["hub.challenge"]);
   }
   return res.sendStatus(403);
 });
 
 app.post("/webhook", (req, res) => {
-  addLog("info", "Incoming webhook event received", req.body?.entry?.[0]?.id || null);
+  addLog("info", "Webhook event received");
   res.sendStatus(200);
 });
 
-// API: Status
-app.get("/api/status", (req, res) => {
+app.get("/api/monitor", (req, res) => {
+  const mem = process.memoryUsage();
+  const load = os.loadavg()[0] || 0;
+  const cpuEst = Math.min(99, Math.max(1, Number(((load / Math.max(1, os.cpus().length)) * 100).toFixed(1))));
   res.json({
     ok: true,
     tokenConfigured: Boolean(WHATSAPP_TOKEN),
     phoneNumberId: PHONE_NUMBER_ID,
-    graphVersion: GRAPH_VERSION,
-    running: state.running,
-    paused: state.paused,
-    currentJob: state.currentJob,
+    uptime: formatUptime(Date.now() - startedAt),
+    cpuPct: cpuEst,
+    ramMb: Number((mem.rss / 1024 / 1024).toFixed(1)),
+    activeSessions: state.sessions.length,
     stats: state.stats,
-    mediaCount: state.mediaList.length,
+    tasks: state.tasks,
+    logs: state.logs.slice(0, 120),
   });
 });
 
-// API: Logs
-app.get("/api/logs", (req, res) => {
-  res.json({ ok: true, logs: state.logs });
+app.get("/api/sessions", (req, res) => res.json({ ok: true, sessions: state.sessions }));
+
+app.delete("/api/sessions/:id", (req, res) => {
+  state.sessions = state.sessions.filter((s) => s.id !== req.params.id);
+  addLog("warn", "Removed session " + req.params.id);
+  res.json({ ok: true });
+});
+
+app.post("/api/pair/request", (req, res) => {
+  const sessionName = String(req.body?.sessionName || "").trim();
+  const phone = normalizePhone(req.body?.phone);
+  if (phone.length < 10) {
+    return res.status(400).json({ ok: false, error: "Country code ke saath valid number daalein" });
+  }
+  state.pairing = {
+    sessionName: sessionName || "Session_" + phone.slice(-4),
+    phone,
+    status: "CLOUD_API_ONLY",
+    updatedAt: new Date().toISOString(),
+  };
+  addLog("warn", "Pairing requested for " + phone + " (Cloud API server does not support Baileys 8-digit code)");
+  res.json({
+    ok: false,
+    error: "Render Cloud API server par 8-digit Baileys pairing code nahi ban sakta. Alag Baileys worker chahiye.",
+    pairing: state.pairing,
+  });
+});
+
+app.get("/api/media", (req, res) => res.json({ ok: true, media: state.mediaList }));
+
+app.post("/api/media", (req, res) => {
+  const label = String(req.body?.label || "Asset").trim();
+  const type = ["image", "video", "document", "audio"].includes(req.body?.type) ? req.body.type : "image";
+  const ref = String(req.body?.ref || "").trim();
+  if (!ref) return res.status(400).json({ ok: false, error: "URL or Media ID required" });
+  const item = { id: "m_" + Date.now().toString(36), label, type, ref };
+  state.mediaList.unshift(item);
+  addLog("info", "Saved media: " + label);
+  res.json({ ok: true, item });
+});
+
+app.post("/api/tasks/:id/delay", (req, res) => {
+  const delaySec = Math.max(2, Number(req.body?.delaySec) || 5);
+  const task = state.tasks.find((t) => t.id === req.params.id);
+  if (!task) return res.status(404).json({ ok: false, error: "Task not found" });
+  task.delaySec = delaySec;
+  addLog("info", "Updated delay for task " + task.type + " to " + delaySec + "s");
+  res.json({ ok: true, task });
+});
+
+app.post("/api/tasks/:id/stop", (req, res) => {
+  const task = state.tasks.find((t) => t.id === req.params.id);
+  if (!task) return res.status(404).json({ ok: false, error: "Task not found" });
+  task.stopRequested = true;
+  task.status = "STOPPING";
+  addLog("warn", "Stopping task " + task.type);
+  res.json({ ok: true });
+});
+
+app.post("/api/sender/start", async (req, res) => {
+  const session = String(req.body?.session || "Aashiq");
+  const targetType = String(req.body?.targetType || "Single Number");
+  const recipients = (req.body?.recipients || []).map(normalizePhone).filter(Boolean);
+  const messages = (req.body?.messages || []).map((m) => String(m).trim()).filter(Boolean);
+  const prefix = String(req.body?.prefix || "").trim();
+  const suffix = String(req.body?.suffix || "").trim();
+  const mentions = String(req.body?.mentions || "").trim();
+  const delaySec = Math.max(2, Number(req.body?.delaySec) || 5);
+  const mode = req.body?.mode === "media" ? "media" : "text";
+  const mediaId = String(req.body?.mediaId || "");
+  const caption = String(req.body?.caption || "");
+
+  if (!recipients.length) return res.status(400).json({ ok: false, error: "Recipient number required" });
+  if (mode === "text" && !messages.length) return res.status(400).json({ ok: false, error: "Message text required" });
+
+  const task = {
+    id: "t_" + Date.now().toString(36),
+    type: mode === "media" ? "MEDIA SEND" : "TXT SENDER",
+    session,
+    target: recipients.join(", ") + " (" + targetType + ")",
+    delaySec,
+    sent: 0,
+    failed: 0,
+    status: "RUNNING",
+    stopRequested: false,
+    startedAt: Date.now(),
+  };
+  state.tasks.unshift(task);
+  state.stats.queued += recipients.length;
+  addLog("info", "Started " + task.type + " for " + recipients.length + " target(s)");
+  res.json({ ok: true, task });
+
+  (async () => {
+    try {
+      for (let i = 0; i < recipients.length; i++) {
+        if (task.stopRequested) break;
+        const to = recipients[i];
+        try {
+          if (mode === "media" && mediaId) {
+            const m = state.mediaList.find((x) => x.id === mediaId);
+            await sendCloudMedia(to, m ? m.type : "image", m ? m.ref : mediaId, caption);
+            task.sent += 1;
+            state.stats.imgSent += 1;
+          } else {
+            const base = messages[i % messages.length];
+            const parts = [];
+            if (prefix) parts.push(prefix);
+            parts.push(base);
+            if (suffix) parts.push(suffix);
+            if (mentions) parts.push(mentions);
+            await sendCloudText(to, parts.join(" "));
+            task.sent += 1;
+            state.stats.msgSent += 1;
+          }
+          addLog("success", "Sent to " + to);
+        } catch (err) {
+          task.failed += 1;
+          state.stats.failed += 1;
+          addLog("error", "Failed " + to + ": " + err.message);
+        } finally {
+          state.stats.queued = Math.max(0, state.stats.queued - 1);
+        }
+        if (i < recipients.length - 1 && !task.stopRequested) {
+          await sleep(task.delaySec * 1000);
+        }
+      }
+    } finally {
+      task.status = task.stopRequested ? "STOPPED" : "DONE";
+      state.tasks = state.tasks.filter((t) => t.id !== task.id || t.status === "RUNNING");
+      addLog("info", "Task finished: " + task.type);
+    }
+  })();
+});
+
+app.post("/api/group/action", (req, res) => {
+  const action = String(req.body?.action || "GROUP_ACTION");
+  const groupId = String(req.body?.groupId || "Cloud Group").trim();
+  const delaySec = Math.max(3, Number(req.body?.delaySec) || 10);
+  addLog("warn", "Group action [" + action + "] queued for " + groupId + " (Cloud API does not support live group loop mutations)");
+  res.json({
+    ok: false,
+    error: "Cloud API se Group Name/DP/Description loop nahi chalta; iske liye alag Baileys session worker chahiye.",
+    action,
+    groupId,
+    delaySec,
+  });
 });
 
 app.post("/api/logs/clear", (req, res) => {
@@ -171,479 +311,326 @@ app.post("/api/logs/clear", (req, res) => {
   res.json({ ok: true });
 });
 
-// API: Media registry (URL or Media ID)
-app.get("/api/media", (req, res) => {
-  res.json({ ok: true, media: state.mediaList });
-});
-
-app.post("/api/media", (req, res) => {
-  const { label, type, ref } = req.body || {};
-  if (!ref) {
-    return res.status(400).json({ ok: false, error: "Media URL or ID is required" });
-  }
-  const item = {
-    id: "m_" + Date.now().toString(36),
-    label: label || "Media asset",
-    type: ["image", "video", "document", "audio"].includes(type) ? type : "image",
-    ref: String(ref).trim(),
-    createdAt: new Date().toISOString(),
-  };
-  state.mediaList.unshift(item);
-  addLog("info", `Saved media asset: ${item.label}`);
-  res.json({ ok: true, item });
-});
-
-// API: Start campaign
-app.post("/api/send/start", async (req, res) => {
-  if (state.running) {
-    return res.status(409).json({ ok: false, error: "A campaign is already running" });
-  }
-
-  const {
-    recipients = [],
-    messages = [],
-    delaySec = 5,
-    mode = "text",
-    mediaId = "",
-    caption = "",
-  } = req.body || {};
-
-  const cleanRecipients = recipients
-    .map(normalizePhone)
-    .filter(Boolean);
-
-  const cleanMessages = messages
-    .map((m) => String(m).trim())
-    .filter(Boolean);
-
-  if (!cleanRecipients.length) {
-    return res.status(400).json({ ok: false, error: "At least one valid recipient number is required" });
-  }
-  if (mode === "text" && !cleanMessages.length) {
-    return res.status(400).json({ ok: false, error: "At least one message line is required" });
-  }
-
-  const safeDelayMs = Math.max(2, Number(delaySec) || 5) * 1000;
-
-  state.running = true;
-  state.paused = false;
-  state.stopRequested = false;
-  state.stats = {
-    sent: 0,
-    failed: 0,
-    queued: cleanRecipients.length,
-  };
-  state.currentJob = {
-    total: cleanRecipients.length,
-    index: 0,
-    mode,
-    delaySec: safeDelayMs / 1000,
-    startedAt: new Date().toISOString(),
-  };
-
-  addLog("info", `Campaign started for ${cleanRecipients.length} recipient(s)`);
-  res.json({ ok: true, job: state.currentJob });
-
-  // Background runner
-  (async () => {
-    try {
-      for (let i = 0; i < cleanRecipients.length; i++) {
-        if (state.stopRequested) {
-          addLog("warn", "Campaign stopped by user");
-          break;
-        }
-
-        while (state.paused && !state.stopRequested) {
-          await sleep(600);
-        }
-        if (state.stopRequested) break;
-
-        const target = cleanRecipients[i];
-        state.currentJob.index = i + 1;
-        state.stats.queued = Math.max(0, cleanRecipients.length - (i + 1));
-
-        try {
-          if (mode === "media" && mediaId) {
-            const mediaItem = state.mediaList.find((m) => m.id === mediaId);
-            const ref = mediaItem ? mediaItem.ref : mediaId;
-            const mType = mediaItem ? mediaItem.type : "image";
-            await sendWhatsAppMedia(target, mType, ref, caption);
-          } else {
-            const line = cleanMessages[i % cleanMessages.length];
-            await sendWhatsAppText(target, line);
-          }
-          state.stats.sent += 1;
-          addLog("success", `Sent to ${target}`);
-        } catch (err) {
-          state.stats.failed += 1;
-          addLog("error", `Failed for ${target}: ${err.message}`);
-        }
-
-        if (i < cleanRecipients.length - 1 && !state.stopRequested) {
-          await sleep(safeDelayMs);
-        }
-      }
-    } finally {
-      state.running = false;
-      state.paused = false;
-      state.stopRequested = false;
-      state.stats.queued = 0;
-      addLog("info", "Campaign finished");
-    }
-  })();
-});
-
-app.post("/api/send/pause", (req, res) => {
-  if (!state.running) return res.json({ ok: true, paused: false });
-  state.paused = !state.paused;
-  addLog("info", state.paused ? "Campaign paused" : "Campaign resumed");
-  res.json({ ok: true, paused: state.paused });
-});
-
-app.post("/api/send/stop", (req, res) => {
-  state.stopRequested = true;
-  state.paused = false;
-  addLog("warn", "Stop requested for active campaign");
-  res.json({ ok: true });
-});
-
-// Dark-themed tabbed Dashboard UI
 app.get("/dashboard", (req, res) => {
   res.type("html").send(`<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Aashiq Cloud Panel</title>
+  <title>Aashiq Bot Server</title>
   <style>
     :root {
-      --bg: #070c14;
-      --card: #0f1726;
-      --card-2: #131f33;
-      --border: #22334d;
-      --text: #e6eefc;
-      --muted: #8ea3c2;
-      --green: #16c784;
-      --green-glow: rgba(22, 199, 132, 0.35);
-      --blue: #2563eb;
-      --red: #ef4444;
+      --bg:#060b14; --card:#0d1626; --card2:#121e33; --border:#20324d;
+      --text:#e8f0ff; --muted:#8fa4c4; --green:#16c784; --blue:#2563eb; --red:#ef4444; --purple:#8b5cf6;
     }
-    * { box-sizing: border-box; font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; }
-    body {
-      margin: 0;
-      background: radial-gradient(circle at top, #0f1d33 0%, var(--bg) 55%);
-      color: var(--text);
-      min-height: 100vh;
-      padding: 16px 14px 92px;
-    }
-    .wrap { max-width: 560px; margin: 0 auto; }
-    .topbar {
-      display: flex; align-items: center; justify-content: space-between;
-      background: var(--card); border: 1.5px solid var(--border);
-      border-radius: 18px; padding: 14px 16px; margin-bottom: 14px;
-    }
-    .brand { font-weight: 800; letter-spacing: 0.6px; font-size: 15px; }
-    .pill {
-      font-size: 12px; padding: 5px 10px; border-radius: 999px;
-      background: rgba(22, 199, 132, 0.14); color: var(--green); border: 1px solid rgba(22, 199, 132, 0.35);
-      font-weight: 700;
-    }
-    .pill.warn { background: rgba(239, 68, 68, 0.14); color: #fca5a5; border-color: rgba(239, 68, 68, 0.4); }
-    .card {
-      background: var(--card); border: 1.5px solid var(--border);
-      border-radius: 20px; padding: 16px; margin-bottom: 14px;
-      box-shadow: 0 10px 30px rgba(0, 0, 0, 0.35);
-    }
-    .title { font-size: 14px; font-weight: 800; text-transform: uppercase; letter-spacing: 0.8px; color: var(--green); margin: 0 0 12px; }
-    label { display: block; font-size: 11px; font-weight: 700; letter-spacing: 0.8px; color: var(--muted); margin: 12px 0 6px; text-transform: uppercase; }
-    input, select, textarea {
-      width: 100%; background: var(--bg); color: var(--text);
-      border: 1.5px solid var(--border); border-radius: 14px;
-      padding: 12px 14px; font-size: 14px; outline: none;
-    }
-    textarea { min-height: 92px; resize: vertical; }
-    input:focus, select:focus, textarea:focus { border-color: var(--green); }
-    .grid-3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; }
-    .stat {
-      background: var(--card-2); border: 1px solid var(--border);
-      border-radius: 16px; padding: 12px; text-align: center;
-    }
-    .stat .num { font-size: 22px; font-weight: 800; }
-    .stat .lbl { font-size: 11px; color: var(--muted); margin-top: 2px; }
-    .btn {
-      width: 100%; border: 0; border-radius: 16px; padding: 14px 16px;
-      font-size: 14px; font-weight: 800; letter-spacing: 0.8px; text-transform: uppercase;
-      cursor: pointer; margin-top: 12px;
-    }
-    .btn-green { background: var(--green); color: #04130c; box-shadow: 0 0 22px var(--green-glow); }
-    .btn-blue { background: var(--blue); color: #fff; }
-    .btn-red { background: var(--red); color: #fff; }
-    .btn-ghost { background: var(--card-2); color: var(--text); border: 1px solid var(--border); }
-    .row { display: flex; gap: 10px; }
-    .row .btn { margin-top: 10px; }
-    .tab-page { display: none; }
-    .tab-page.active { display: block; }
-    .log-item {
-      border-bottom: 1px solid var(--border); padding: 10px 2px; font-size: 12.5px;
-    }
-    .log-item:last-child { border-bottom: 0; }
-    .log-time { color: var(--muted); font-size: 11px; }
-    .bottom-nav {
-      position: fixed; left: 0; right: 0; bottom: 0;
-      background: rgba(9, 15, 26, 0.96); backdrop-filter: blur(12px);
-      border-top: 1.5px solid var(--border);
-      display: grid; grid-template-columns: repeat(4, 1fr);
-      padding: 8px 6px 12px; z-index: 50;
-    }
-    .nav-btn {
-      background: none; border: 0; color: var(--muted);
-      display: flex; flex-direction: column; align-items: center; gap: 4px;
-      font-size: 11px; font-weight: 800; letter-spacing: 0.6px; cursor: pointer;
-    }
-    .nav-btn.active { color: var(--green); text-shadow: 0 0 12px var(--green-glow); }
-    .file-btn {
-      display: inline-flex; align-items: center; justify-content: center; width: 100%;
-      background: var(--blue); color: #fff; border-radius: 14px; padding: 12px;
-      font-weight: 800; font-size: 13px; cursor: pointer; margin-top: 6px;
-    }
-    input[type="file"] { display: none; }
+    * { box-sizing:border-box; font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif; }
+    body { margin:0; background:radial-gradient(circle at top,#0f1e36 0%,var(--bg) 55%); color:var(--text); padding:14px 12px 92px; }
+    .wrap { max-width:580px; margin:0 auto; }
+    .hdr { display:flex; align-items:center; justify-content:space-between; background:var(--card); border:1.5px solid var(--border); border-radius:16px; padding:12px 14px; margin-bottom:12px; }
+    .hdr-title { font-weight:800; font-size:15px; letter-spacing:0.6px; }
+    .badge { background:rgba(22,199,132,0.14); color:var(--green); border:1px solid rgba(22,199,132,0.35); border-radius:999px; padding:5px 10px; font-size:11px; font-weight:800; }
+    .grid2 { display:grid; grid-template-columns:repeat(2,1fr); gap:10px; margin-bottom:12px; }
+    .kpi { background:var(--card); border:1.5px solid var(--border); border-radius:16px; padding:13px; }
+    .kpi .lbl { font-size:10.5px; color:var(--muted); font-weight:800; letter-spacing:0.6px; }
+    .kpi .val { font-size:22px; font-weight:900; margin-top:4px; }
+    .kpi .sub { font-size:11px; color:var(--green); margin-top:3px; }
+    .card { background:var(--card); border:1.5px solid var(--border); border-radius:18px; padding:14px; margin-bottom:12px; }
+    .title { font-size:13px; font-weight:800; letter-spacing:0.6px; margin-bottom:10px; color:var(--green); }
+    label { display:block; font-size:11px; color:var(--muted); font-weight:700; margin:10px 0 5px; text-transform:uppercase; }
+    input,select,textarea { width:100%; background:var(--bg); color:var(--text); border:1.5px solid var(--border); border-radius:12px; padding:11px 12px; font-size:13.5px; outline:none; }
+    textarea { min-height:82px; resize:vertical; }
+    .row2 { display:grid; grid-template-columns:1fr 1fr; gap:10px; }
+    .btn { width:100%; border:0; border-radius:14px; padding:12px 14px; font-weight:800; font-size:13px; cursor:pointer; margin-top:10px; color:#fff; }
+    .btn-green { background:var(--green); color:#04140d; }
+    .btn-blue { background:var(--blue); }
+    .btn-purple { background:var(--purple); }
+    .btn-red { background:var(--red); }
+    .task { background:var(--card2); border:1px solid var(--border); border-radius:14px; padding:12px; margin-bottom:10px; }
+    .task-top { display:flex; justify-content:space-between; align-items:center; font-size:12px; font-weight:800; margin-bottom:6px; }
+    .task-meta { font-size:12px; color:var(--muted); margin-bottom:8px; }
+    .task-ctrl { display:flex; gap:8px; align-items:center; }
+    .task-ctrl input { width:72px; padding:8px; }
+    .task-ctrl .btn { margin-top:0; padding:9px 12px; width:auto; }
+    .page { display:none; }
+    .page.active { display:block; }
+    .log { font-size:12px; border-bottom:1px solid var(--border); padding:8px 2px; }
+    .nav { position:fixed; left:0; right:0; bottom:0; background:rgba(7,13,24,0.96); border-top:1.5px solid var(--border); display:grid; grid-template-columns:repeat(4,1fr); padding:8px 4px 12px; }
+    .nav button { background:none; border:0; color:var(--muted); font-size:10.5px; font-weight:800; display:flex; flex-direction:column; align-items:center; gap:3px; cursor:pointer; }
+    .nav button.active { color:var(--green); }
+    .file-lbl { display:block; text-align:center; background:var(--card2); border:1px solid var(--border); border-radius:12px; padding:10px; font-size:12.5px; font-weight:700; cursor:pointer; }
+    input[type="file"] { display:none; }
+    .note { font-size:12px; color:var(--muted); background:var(--card2); border:1px dashed var(--border); border-radius:12px; padding:10px; margin-top:10px; }
   </style>
 </head>
 <body>
   <div class="wrap">
-    <div class="topbar">
-      <div class="brand">AASHIQ CLOUD PANEL</div>
-      <div id="tokenPill" class="pill warn">Checking...</div>
+    <div class="hdr">
+      <div class="hdr-title">ASHU / AASHIQ SERVER</div>
+      <div id="hdrStatus" class="badge">CHECKING</div>
     </div>
 
-    <!-- HOME -->
-    <section id="page-home" class="tab-page active">
+    <section id="p-monitor" class="page active">
+      <div class="grid2">
+        <div class="kpi"><div class="lbl">SERVER UPTIME</div><div id="kUptime" class="val">00:00:00</div><div class="sub">Render Node</div></div>
+        <div class="kpi"><div class="lbl">CPU / RAM LOAD</div><div id="kLoad" class="val">0% / 0MB</div><div id="kSess" class="sub">0 Active Sessions</div></div>
+        <div class="kpi"><div class="lbl">MESSAGES SENT</div><div id="kMsg" class="val">0</div><div class="sub">Live Counter</div></div>
+        <div class="kpi"><div class="lbl">IMAGES / MEDIA</div><div id="kImg" class="val">0</div><div class="sub">Live Counter</div></div>
+      </div>
       <div class="card">
-        <div class="title">Overview</div>
-        <div class="grid-3">
-          <div class="stat"><div id="stSent" class="num">0</div><div class="lbl">SENT</div></div>
-          <div class="stat"><div id="stFailed" class="num">0</div><div class="lbl">FAILED</div></div>
-          <div class="stat"><div id="stQueued" class="num">0</div><div class="lbl">QUEUED</div></div>
-        </div>
-        <label>Phone Number ID</label>
-        <input id="phoneIdView" type="text" readonly />
-        <label>Campaign Status</label>
-        <input id="runStatusView" type="text" readonly value="IDLE" />
+        <div class="title">RUNNING TASKS</div>
+        <div id="tasksBox"><div class="note">No active tasks.</div></div>
+      </div>
+      <div class="card">
+        <div class="title">LIVE LOGS</div>
+        <button class="btn btn-red" style="margin-top:0;margin-bottom:8px;" onclick="clearLogs()">CLEAR LOGS</button>
+        <div id="logsBox"></div>
       </div>
     </section>
 
-    <!-- SEND -->
-    <section id="page-send" class="tab-page">
+    <section id="p-sessions" class="page">
       <div class="card">
-        <div class="title">WhatsApp Cloud Campaign</div>
-        <label>Target Numbers (one per line or comma separated)</label>
-        <textarea id="recipientsInput" placeholder="917084856843"></textarea>
+        <div class="title">LINK NEW WHATSAPP (PAIRING CODE)</div>
+        <label>Session Name (Unique ID)</label>
+        <input id="pairName" placeholder="Aashiq_Main_1" />
+        <label>WhatsApp Number (Country code ke saath)</label>
+        <input id="pairPhone" placeholder="917084856843" />
+        <button class="btn btn-green" onclick="requestPair()">GET 8-DIGIT PAIRING CODE</button>
+        <div id="pairMsg" class="note">Cloud API server par real 8-digit pairing code ke liye alag Baileys worker chahiye.</div>
+      </div>
+      <div class="card">
+        <div class="title">CONNECTED SESSIONS</div>
+        <div id="sessionsBox"></div>
+      </div>
+    </section>
 
-        <label>Upload Recipients (.txt)</label>
-        <label class="file-btn" for="txtUpload">CHOOSE .TXT FILE</label>
-        <input id="txtUpload" type="file" accept=".txt" />
-
+    <section id="p-sender" class="page">
+      <div class="card">
+        <div class="title">NON-STOP TXT & MEDIA SENDER</div>
+        <label>Active Session</label>
+        <select id="sendSession"><option value="Aashiq">Aashiq (917084856843)</option></select>
+        <div class="row2">
+          <div><label>Target Type</label><select id="targetType"><option>Single Number</option><option>Broadcast List</option></select></div>
+          <div><label>Delay (Seconds)</label><input id="sendDelay" type="number" min="2" value="5" /></div>
+        </div>
+        <label>Target Numbers (1 per line)</label>
+        <textarea id="sendTargets" placeholder="917084856843"></textarea>
+        <label class="file-lbl" for="txtFile">UPLOAD .TXT RECIPIENTS</label>
+        <input id="txtFile" type="file" accept=".txt" />
+        <div class="row2">
+          <div><label>Prefix (Optional)</label><input id="sendPrefix" placeholder="Prefix" /></div>
+          <div><label>Suffix (Optional)</label><input id="sendSuffix" placeholder="Suffix" /></div>
+        </div>
+        <label>Mention Numbers (Optional)</label>
+        <input id="sendMentions" placeholder="919811111111" />
         <label>Mode</label>
-        <select id="modeSelect">
+        <select id="sendMode" onchange="toggleSendMode()">
           <option value="text">Text Messages</option>
           <option value="media">Saved Media Asset</option>
         </select>
-
-        <div id="mediaSelectWrap" style="display:none;">
-          <label>Select Media Asset</label>
-          <select id="mediaSelect"></select>
-          <label>Caption (optional)</label>
-          <input id="captionInput" type="text" placeholder="Enter caption" />
+        <div id="mediaPickerWrap" style="display:none;">
+          <label>Saved Media</label>
+          <select id="sendMediaId"></select>
+          <label>Caption</label>
+          <input id="sendCaption" placeholder="Optional caption" />
         </div>
-
-        <div id="textWrap">
-          <label>Messages (rotates line by line)</label>
-          <textarea id="messagesInput" placeholder="Hello from Cloud API"></textarea>
+        <div id="textPickerWrap">
+          <label>Messages (1 per line)</label>
+          <textarea id="sendMessages" placeholder="Hello&#10;Kaise ho"></textarea>
         </div>
-
-        <label>Delay (Seconds, min 2)</label>
-        <input id="delayInput" type="number" min="2" value="5" />
-
-        <button id="startBtn" class="btn btn-green">▶ START SENDING</button>
-        <div class="row">
-          <button id="pauseBtn" class="btn btn-ghost">PAUSE / RESUME</button>
-          <button id="stopBtn" class="btn btn-red">STOP</button>
-        </div>
+        <button class="btn btn-green" onclick="startSender()">START SENDING</button>
+      </div>
+      <div class="card">
+        <div class="title">MEDIA REGISTRY</div>
+        <label>Label</label><input id="mLabel" placeholder="Banner" />
+        <label>Type</label><select id="mType"><option>image</option><option>video</option><option>document</option><option>audio</option></select>
+        <label>HTTPS URL or Media ID</label><input id="mRef" placeholder="https://..." />
+        <button class="btn btn-blue" onclick="saveMedia()">SAVE MEDIA</button>
+        <div id="mediaBox" style="margin-top:10px;"></div>
       </div>
     </section>
 
-    <!-- MEDIA -->
-    <section id="page-media" class="tab-page">
+    <section id="p-group" class="page">
       <div class="card">
-        <div class="title">Media Registry</div>
-        <label>Label</label>
-        <input id="mediaLabel" type="text" placeholder="Promo Banner" />
-        <label>Type</label>
-        <select id="mediaType">
-          <option value="image">image</option>
-          <option value="video">video</option>
-          <option value="document">document</option>
-          <option value="audio">audio</option>
-        </select>
-        <label>Public HTTPS URL or WhatsApp Media ID</label>
-        <input id="mediaRef" type="text" placeholder="https://... or media_id" />
-        <button id="saveMediaBtn" class="btn btn-blue">SAVE MEDIA</button>
-      </div>
-      <div class="card">
-        <div class="title">Saved Assets</div>
-        <div id="mediaList"></div>
-      </div>
-    </section>
-
-    <!-- LOGS -->
-    <section id="page-logs" class="tab-page">
-      <div class="card">
-        <div class="title">Live Logs</div>
-        <button id="clearLogsBtn" class="btn btn-ghost" style="margin-top:0;margin-bottom:10px;">CLEAR LOGS</button>
-        <div id="logsContainer"></div>
+        <div class="title">GROUP CONTROLS (CLOUD NOTICE)</div>
+        <label>Group ID / Name</label>
+        <input id="grpId" placeholder="Wp server testing gc" />
+        <label>Group Name Loop Text</label>
+        <textarea id="grpNameText" placeholder="Har line alag name"></textarea>
+        <div class="row2">
+          <div><label>Mode</label><select><option>Non-Stop Loop</option></select></div>
+          <div><label>Delay (s)</label><input id="grpDelay" type="number" min="3" value="10" /></div>
+        </div>
+        <button class="btn btn-purple" onclick="groupAction('GROUP_NAME')">APPLY GROUP NAME</button>
+        <button class="btn btn-blue" onclick="groupAction('GROUP_DP')">UPDATE GROUP ICON</button>
+        <button class="btn btn-green" onclick="groupAction('GROUP_DESC')">UPDATE GROUP DESC</button>
+        <div class="note">Note: Cloud API mein group name/DP/desc loop supported nahi hai; ye buttons status/log test ke liye hain.</div>
       </div>
     </section>
   </div>
 
-  <nav class="bottom-nav">
-    <button class="nav-btn active" data-tab="home"><span>🏠</span><span>HOME</span></button>
-    <button class="nav-btn" data-tab="send"><span>📨</span><span>SEND</span></button>
-    <button class="nav-btn" data-tab="media"><span>🖼️</span><span>MEDIA</span></button>
-    <button class="nav-btn" data-tab="logs"><span>📜</span><span>LOGS</span></button>
+  <nav class="nav">
+    <button class="active" data-p="monitor"><span>📊</span><span>MONITOR</span></button>
+    <button data-p="sessions"><span>🔗</span><span>SESSIONS</span></button>
+    <button data-p="sender"><span>💬</span><span>SENDER</span></button>
+    <button data-p="group"><span>👥</span><span>GROUP</span></button>
   </nav>
 
   <script>
-    const navBtns = document.querySelectorAll(".nav-btn");
-    navBtns.forEach((btn) => {
-      btn.addEventListener("click", () => {
-        navBtns.forEach((b) => b.classList.remove("active"));
-        btn.classList.add("active");
-        document.querySelectorAll(".tab-page").forEach((p) => p.classList.remove("active"));
-        document.getElementById("page-" + btn.dataset.tab).classList.add("active");
-        refreshAll();
+    document.querySelectorAll(".nav button").forEach((b) => {
+      b.addEventListener("click", () => {
+        document.querySelectorAll(".nav button").forEach((x) => x.classList.remove("active"));
+        b.classList.add("active");
+        document.querySelectorAll(".page").forEach((p) => p.classList.remove("active"));
+        document.getElementById("p-" + b.dataset.p).classList.add("active");
+        refresh();
       });
     });
 
-    const modeSelect = document.getElementById("modeSelect");
-    modeSelect.addEventListener("change", () => {
-      const isMedia = modeSelect.value === "media";
-      document.getElementById("mediaSelectWrap").style.display = isMedia ? "block" : "none";
-      document.getElementById("textWrap").style.display = isMedia ? "none" : "block";
-    });
-
-    document.getElementById("txtUpload").addEventListener("change", async (e) => {
-      const file = e.target.files?.[0];
-      if (!file) return;
-      const text = await file.text();
-      const cur = document.getElementById("recipientsInput").value.trim();
-      document.getElementById("recipientsInput").value = cur ? cur + "\\n" + text.trim() : text.trim();
-    });
-
-    document.getElementById("startBtn").addEventListener("click", async () => {
-      const recipients = document.getElementById("recipientsInput").value
-        .split(/[\\n,]+/).map((s) => s.trim()).filter(Boolean);
-      const messages = document.getElementById("messagesInput").value
-        .split(/\\n+/).map((s) => s.trim()).filter(Boolean);
-      const delaySec = Number(document.getElementById("delayInput").value || 5);
-      const mode = modeSelect.value;
-      const mediaId = document.getElementById("mediaSelect").value;
-      const caption = document.getElementById("captionInput").value;
-
-      const res = await fetch("/api/send/start", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ recipients, messages, delaySec, mode, mediaId, caption }),
-      });
-      const data = await res.json();
-      alert(data.ok ? "Campaign started!" : (data.error || "Failed to start"));
-      refreshAll();
-    });
-
-    document.getElementById("pauseBtn").addEventListener("click", async () => {
-      await fetch("/api/send/pause", { method: "POST" });
-      refreshAll();
-    });
-
-    document.getElementById("stopBtn").addEventListener("click", async () => {
-      await fetch("/api/send/stop", { method: "POST" });
-      refreshAll();
-    });
-
-    document.getElementById("saveMediaBtn").addEventListener("click", async () => {
-      const label = document.getElementById("mediaLabel").value;
-      const type = document.getElementById("mediaType").value;
-      const ref = document.getElementById("mediaRef").value;
-      const res = await fetch("/api/media", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ label, type, ref }),
-      });
-      const data = await res.json();
-      if (!data.ok) return alert(data.error || "Failed");
-      document.getElementById("mediaLabel").value = "";
-      document.getElementById("mediaRef").value = "";
-      refreshAll();
-    });
-
-    document.getElementById("clearLogsBtn").addEventListener("click", async () => {
-      await fetch("/api/logs/clear", { method: "POST" });
-      refreshAll();
-    });
-
-    async function refreshAll() {
-      try {
-        const [stRes, mRes, lRes] = await Promise.all([
-          fetch("/api/status"),
-          fetch("/api/media"),
-          fetch("/api/logs"),
-        ]);
-        const st = await stRes.json();
-        const media = await mRes.json();
-        const logs = await lRes.json();
-
-        const pill = document.getElementById("tokenPill");
-        if (st.tokenConfigured) {
-          pill.textContent = "TOKEN READY";
-          pill.className = "pill";
-        } else {
-          pill.textContent = "NO TOKEN";
-          pill.className = "pill warn";
-        }
-
-        document.getElementById("phoneIdView").value = st.phoneNumberId || "";
-        document.getElementById("stSent").textContent = st.stats?.sent ?? 0;
-        document.getElementById("stFailed").textContent = st.stats?.failed ?? 0;
-        document.getElementById("stQueued").textContent = st.stats?.queued ?? 0;
-        document.getElementById("runStatusView").value = st.running
-          ? (st.paused ? "PAUSED" : "RUNNING")
-          : "IDLE";
-
-        const select = document.getElementById("mediaSelect");
-        const listEl = document.getElementById("mediaList");
-        const items = media.media || []
-        select.innerHTML = items.map((m) => '<option value="' + m.id + '">' + m.label + ' (' + m.type + ')</option>').join('');
-
-        listEl.innerHTML = items.length
-          ? items.map((m) => `<div class="log-item"><strong>${m.label}</strong> [${m.type}]<div class="log-time">${m.ref}</div></div>`).join("")
-          : `<div class="log-time">No media saved yet.</div>`;
-
-        const logsEl = document.getElementById("logsContainer");
-        const entries = logs.logs || [];
-        logsEl.innerHTML = entries.length
-          ? entries.map((e) => `<div class="log-item"><span class="log-time">${e.time.slice(11, 19)}</span> · <strong>${e.level.toUpperCase()}</strong>: ${e.message}</div>`).join("")
-          : `<div class="log-time">No logs yet.</div>`;
-      } catch (e) {
-        // ignore transient poll errors
-      }
+    function toggleSendMode() {
+      const isMedia = document.getElementById("sendMode").value === "media";
+      document.getElementById("mediaPickerWrap").style.display = isMedia ? "block" : "none";
+      document.getElementById("textPickerWrap").style.display = isMedia ? "none" : "block";
     }
 
-    refreshAll();
-    setInterval(refreshAll, 3000);
+    document.getElementById("txtFile").addEventListener("change", async (e) => {
+      const f = e.target.files?.[0];
+      if (!f) return;
+      const t = await f.text();
+      const el = document.getElementById("sendTargets");
+      el.value = (el.value.trim() ? el.value.trim() + "\\n" : "") + t.trim();
+    });
+
+    async function requestPair() {
+      const sessionName = document.getElementById("pairName").value;
+      const phone = document.getElementById("pairPhone").value;
+      const r = await fetch("/api/pair/request", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ sessionName, phone }),
+      });
+      const d = await r.json();
+      document.getElementById("pairMsg").textContent = d.error || "Done";
+      refresh();
+    }
+
+    async function saveMedia() {
+      const label = document.getElementById("mLabel").value;
+      const type = document.getElementById("mType").value;
+      const ref = document.getElementById("mRef").value;
+      const r = await fetch("/api/media", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ label, type, ref }),
+      });
+      const d = await r.json();
+      if (!d.ok) return alert(d.error || "Failed");
+      document.getElementById("mLabel").value = "";
+      document.getElementById("mRef").value = "";
+      refresh();
+    }
+
+    async function startSender() {
+      const recipients = document.getElementById("sendTargets").value.split(/[\\n,]+/).map((s) => s.trim()).filter(Boolean);
+      const messages = document.getElementById("sendMessages").value.split(/\\n+/).map((s) => s.trim()).filter(Boolean);
+      const body = {
+        session: document.getElementById("sendSession").value,
+        targetType: document.getElementById("targetType").value,
+        delaySec: Number(document.getElementById("sendDelay").value || 5),
+        prefix: document.getElementById("sendPrefix").value,
+        suffix: document.getElementById("sendSuffix").value,
+        mentions: document.getElementById("sendMentions").value,
+        mode: document.getElementById("sendMode").value,
+        mediaId: document.getElementById("sendMediaId").value,
+        caption: document.getElementById("sendCaption").value,
+        recipients, messages,
+      };
+      const r = await fetch("/api/sender/start", {
+        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+      });
+      const d = await r.json();
+      alert(d.ok ? "Task started" : (d.error || "Failed"));
+      refresh();
+    }
+
+    async function updateTaskDelay(id) {
+      const delaySec = Number(document.getElementById("d_" + id).value || 5);
+      await fetch("/api/tasks/" + id + "/delay", {
+        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ delaySec }),
+      });
+      refresh();
+    }
+
+    async function stopTask(id) {
+      await fetch("/api/tasks/" + id + "/stop", { method: "POST" });
+      refresh();
+    }
+
+    async function groupAction(action) {
+      const r = await fetch("/api/group/action", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action,
+          groupId: document.getElementById("grpId").value,
+          delaySec: Number(document.getElementById("grpDelay").value || 10),
+        }),
+      });
+      const d = await r.json();
+      alert(d.error || "Queued");
+      refresh();
+    }
+
+    async function delSession(id) {
+      await fetch("/api/sessions/" + id, { method: "DELETE" });
+      refresh();
+    }
+
+    async function clearLogs() {
+      await fetch("/api/logs/clear", { method: "POST" });
+      refresh();
+    }
+
+    async function refresh() {
+      try {
+        const [mRes, sRes, medRes] = await Promise.all([
+          fetch("/api/monitor"), fetch("/api/sessions"), fetch("/api/media"),
+        ]);
+        const m = await mRes.json();
+        const s = await sRes.json();
+        const med = await medRes.json();
+
+        document.getElementById("hdrStatus").textContent = m.tokenConfigured ? "TOKEN READY" : "NO TOKEN";
+        document.getElementById("kUptime").textContent = m.uptime || "00:00:00";
+        document.getElementById("kLoad").textContent = (m.cpuPct || 0) + "% / " + (m.ramMb || 0) + "MB";
+        document.getElementById("kSess").textContent = (m.activeSessions || 0) + " Active Sessions";
+        document.getElementById("kMsg").textContent = m.stats?.msgSent ?? 0;
+        document.getElementById("kImg").textContent = m.stats?.imgSent ?? 0;
+
+        const tasks = m.tasks || [];
+        document.getElementById("tasksBox").innerHTML = tasks.length
+          ? tasks.map((t) => '<div class="task"><div class="task-top"><span>' + t.type + '</span><span>' + t.status + ' (' + t.sent + ' SENT)</span></div><div class="task-meta">Session: ' + t.session + ' | Target: ' + t.target + '</div><div class="task-ctrl"><input id="d_' + t.id + '" type="number" min="2" value="' + t.delaySec + '" /><button class="btn btn-blue" onclick="updateTaskDelay(\'' + t.id + '\')">Save</button><button class="btn btn-red" onclick="stopTask(\'' + t.id + '\')">Stop</button></div></div>').join("")
+          : '<div class="note">No active tasks.</div>';
+
+        const sess = s.sessions || [];
+        document.getElementById("sessionsBox").innerHTML = sess.length
+          ? sess.map((x) => '<div class="task"><div class="task-top"><span>' + x.label + ' (+' + x.phone + ')</span><button class="btn btn-red" style="margin:0;padding:6px 10px;width:auto;" onclick="delSession(\'' + x.id + '\')">Delete</button></div></div>').join("")
+          : '<div class="note">No sessions.</div>';
+
+        const items = med.media || [];
+        document.getElementById("sendMediaId").innerHTML = items.map((x) => '<option value="' + x.id + '">' + x.label + ' (' + x.type + ')</option>').join("");
+        document.getElementById("mediaBox").innerHTML = items.map((x) => '<div class="log"><strong>' + x.label + '</strong> [' + x.type + '] - ' + x.ref + '</div>').join("");
+
+        const logs = m.logs || [];
+        document.getElementById("logsBox").innerHTML = logs.length
+          ? logs.map((l) => '<div class="log"><strong>' + l.level.toUpperCase() + '</strong>: ' + l.message + '</div>').join("")
+          : '<div class="note">No logs yet.</div>';
+      } catch (e) {}
+    }
+
+    refresh();
+    setInterval(refresh, 3000);
   </script>
 </body>
 </html>`);
 });
 
 app.listen(PORT, () => {
-  addLog("info", `Server listening on port ${PORT}`);
+  addLog("info", "AASHIQ BOT SERVER listening on port " + PORT);
 });
