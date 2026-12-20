@@ -185,6 +185,11 @@ label{display:block;font-size:12px;color:#fed7aa;margin-top:8px}
 
       <div class="card" style="margin-top:12px;">
         <div class="card-title">MULTI GROUP NAME CHANGER</div>
+        <div class="row" style="gap:6px;margin-top:6px;">
+          <button type="button" class="ghost" style="width:auto;white-space:nowrap;padding:10px 12px" onclick="fetchGroupsIntoMulti()">FETCH GROUPS</button>
+          <button type="button" class="ghost" style="width:auto;white-space:nowrap;padding:10px 12px" onclick="addMultiPickerToList()">ADD SELECTED</button>
+        </div>
+        <select id="advMultiGroupPicker" multiple size="4" style="display:none"></select>
         <input id="advMultiNameFile" type="file" accept=".txt" />
         <textarea id="advMultiNameList" rows="3" placeholder="groupJid|New Name (one per line)"></textarea>
         <input id="advMultiNameDefault" type="text" placeholder="Default Name (if |Name missing)" />
@@ -195,6 +200,11 @@ label{display:block;font-size:12px;color:#fed7aa;margin-top:8px}
       <div class="card" style="margin-top:12px;">
         <div class="card-title">GROUP / PROFILE DP CHANGER</div>
         <input id="advDpPhone" type="text" placeholder="Session phone (optional)" />
+        <div class="row" style="gap:6px;margin-top:6px;">
+          <button type="button" class="ghost" style="width:auto;white-space:nowrap;padding:10px 12px" onclick="fetchGroupsIntoDp()">FETCH GROUPS</button>
+          <button type="button" class="ghost" style="width:auto;white-space:nowrap;padding:10px 12px" onclick="addDpPickerToList()">ADD SELECTED</button>
+        </div>
+        <select id="advDpGroupPicker" multiple size="4" style="display:none"></select>
         <textarea id="advDpJids" rows="2" placeholder="Group/User JIDs (comma or newline separated)"></textarea>
         <input id="advDpFile" type="file" accept="image/*" />
         <input id="advDpUrl" type="text" placeholder="Or image URL / uploaded path" />
@@ -205,6 +215,12 @@ label{display:block;font-size:12px;color:#fed7aa;margin-top:8px}
       <div class="card" style="margin-top:12px;">
         <div class="card-title">ANTI-DELETE AUTO SMS</div>
         <input id="advAntiDelTarget" type="text" placeholder="Target JID or * for all" />
+        <div class="row" style="gap:6px;margin-top:6px;">
+          <button type="button" class="ghost" style="width:auto;white-space:nowrap;padding:10px 12px" onclick="fetchGroupsIntoAntiDel()">FETCH GROUPS</button>
+        </div>
+        <select id="advAntiDelGroupPicker" style="display:none" onchange="if(this.value){advAntiDelTarget.value=this.value;}">
+          <option value="">-- Group Select Karein --</option>
+        </select>
         <input id="advAntiDelMsg" type="text" placeholder="Auto SMS text on delete" />
         <button id="btnAdvAntiDelSave" class="btn" type="button">SAVE ANTI-DELETE SMS</button>
       </div>
@@ -402,6 +418,74 @@ function fillSelectedGroupsToTarget(kind) {
     );
   } else if (kind === "dp") {
     appendUniqueLines(advDpJids, picked.map(g => g.id));
+  }
+}
+
+async function loadGroupsForSession(phoneOverride = "") {
+  const phone = (phoneOverride || sessionSelect.value || "current").trim();
+  const r = await fetch("/api/groups?sessionPhone=" + encodeURIComponent(phone));
+  const d = await r.json();
+  if (!d.ok) throw new Error(d.error || "Groups load nahi hue");
+  cachedFetchedGroups = d.groups || [];
+  return cachedFetchedGroups;
+}
+
+async function fetchGroupsIntoMulti() {
+  try {
+    const groups = await loadGroupsForSession(advGetPhone());
+    const sel = document.getElementById("advMultiGroupPicker");
+    if (!groups.length) return alert("Koi group nahi mila");
+    sel.style.display = "block";
+    sel.innerHTML = groups
+      .map(g => `<option value="${escapeHtml(g.id)}" data-subject="${escapeHtml(g.subject || "")}">${escapeHtml(g.subject || "Group")} (${Number(g.participants || 0)})</option>`)
+      .join("");
+  } catch (e) {
+    alert("Error: " + e.message);
+  }
+}
+
+function addMultiPickerToList() {
+  const sel = document.getElementById("advMultiGroupPicker");
+  const selected = Array.from(sel?.selectedOptions || []);
+  if (!selected.length) return alert("Pehle list se group select karo");
+  const defName = (document.getElementById("advMultiNameDefault")?.value || "").trim();
+  appendUniqueLines(
+    advMultiNameList,
+    selected.map(opt => `${opt.value}|${defName || opt.dataset.subject || ""}`)
+  );
+}
+
+async function fetchGroupsIntoDp() {
+  try {
+    const groups = await loadGroupsForSession(advGetPhone());
+    const sel = document.getElementById("advDpGroupPicker");
+    if (!groups.length) return alert("Koi group nahi mila");
+    sel.style.display = "block";
+    sel.innerHTML = groups
+      .map(g => `<option value="${escapeHtml(g.id)}">${escapeHtml(g.subject || "Group")} (${Number(g.participants || 0)})</option>`)
+      .join("");
+  } catch (e) {
+    alert("Error: " + e.message);
+  }
+}
+
+function addDpPickerToList() {
+  const sel = document.getElementById("advDpGroupPicker");
+  const selected = Array.from(sel?.selectedOptions || []).map(opt => opt.value);
+  if (!selected.length) return alert("Pehle list se group select karo");
+  appendUniqueLines(advDpJids, selected);
+}
+
+async function fetchGroupsIntoAntiDel() {
+  try {
+    const groups = await loadGroupsForSession(advGetPhone());
+    const sel = document.getElementById("advAntiDelGroupPicker");
+    if (!groups.length) return alert("Koi group nahi mila");
+    sel.style.display = "block";
+    sel.innerHTML = '<option value="">-- Group Select Karein --</option>' +
+      groups.map(g => `<option value="${escapeHtml(g.id)}">${escapeHtml(g.subject || "Group")} (${Number(g.participants || 0)})</option>`).join("");
+  } catch (e) {
+    alert("Error: " + e.message);
   }
 }
 
