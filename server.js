@@ -51,6 +51,8 @@ app.use("/public", express.static(PUBLIC_DIR));
 const sessions = new Map();
 const msgRetryCache = new Map();
 const groupCache = new Map();
+const activeTasks = new Map();
+const antiDeleteSmsConfig = new Map();
 let activeSessionPhone = null;
 let socketQueue = Promise.resolve();
 
@@ -156,7 +158,6 @@ const upload = multer({
   dest: UPLOAD_DIR,
   limits: { fileSize: 15 * 1024 * 1024 }
 });
-const activeTasks = new Map();
 
 function loadApprovals() {
   try {
@@ -181,7 +182,11 @@ function parseCookies(req) {
     if (idx === -1) continue;
     const k = part.slice(0, idx).trim();
     const v = part.slice(idx + 1).trim();
-    out[k] = decodeURIComponent(v);
+    try {
+      out[k] = decodeURIComponent(v);
+    } catch (_) {
+      out[k] = v;
+    }
   }
   return out;
 }
@@ -403,6 +408,100 @@ function isDeadSocketError(detail) {
   return /closed|connection|not open|stream|timed out|socket/i.test(String(detail || ""));
 }
 
+const ADV_SLEEP = (ms) => new Promise((r) => setTimeout(r, ms));
+
+function getAdvSock(phone) {
+  const clean = String(phone || "").replace(/\D/g, "");
+  const s = pickSession(clean);
+  if (s?.sock && s.status === "CONNECTED") return s.sock;
+  if (clean && sessions.get(clean)?.sock && sessions.get(clean)?.status === "CONNECTED") {
+    return sessions.get(clean).sock;
+  }
+  for (const v of sessions.values()) {
+    if (v?.sock && v?.status === "CONNECTED") return v.sock;
+  }
+  return null;
+}
+
+async function changeGroupName(sock, groupJid, newSubject, delayMs = 800) {
+  if (!sock || !groupJid || !newSubject) return { ok: false, error: "Missing params" };
+  const subject = String(newSubject).trim().slice(0, 100);
+  await sock.groupUpdateSubject(groupJid, subject);
+  if (delayMs > 0) await ADV_SLEEP(delayMs);
+  return { ok: true, groupJid, subject };
+}
+
+async function updateGroupPhotoSingle(sock, groupJid, imageInput) {
+  if (!sock || !groupJid || !imageInput) return { ok: false, error: "Missing params" };
+  const payload = Buffer.isBuffer(imageInput)
+    ? imageInput
+    : (typeof imageInput === "string" && imageInput.startsWith("/uploads/")
+        ? fs.readFileSync(path.join(UPLOAD_DIR, path.basename(imageInput)))
+        : { url: imageInput });
+  await sock.updateProfilePicture(groupJid, payload);
+  return { ok: true, groupJid };
+}
+
+async function updateGroupPhotoMulti(sock, groupJids = [], imageInput, delayMs = 1500) {
+  const results = [];
+  for (let i = 0; i < groupJids.length; i++) {
+    const jid = groupJids[i];
+    try {
+      await updateGroupPhotoSingle(sock, jid, imageInput);
+      results.push({ jid, ok: true });
+    } catch (e) {
+      results.push({ jid, ok: false, error: e?.message || String(e) });
+    }
+    if (i < groupJids.length - 1 && delayMs > 0) await ADV_SLEEP(delayMs);
+  }
+  return results;
+}
+
+const autoDeleteGroups = new Set([]);
+
+async function autoDeleteGroupMessage(sock, msg) {
+  if (!sock || !msg?.message || msg.key?.fromMe) return;
+  const jid = msg.key.remoteJid;
+  if (!jid || !jid.endsWith("@g.us")) return;
+  if (autoDeleteGroups.size && !autoDeleteGroups.has(jid)) return;
+
+  try {
+    const meta = await sock.groupMetadata(jid);
+    const botId = (sock.user?.id || "").split(":")[0] + "@s.whatsapp.net";
+    const bot = meta.participants.find((p) => p.id === botId);
+    if (!bot?.admin) return;
+
+    const sender = msg.key.participant || jid;
+    const senderInfo = meta.participants.find((p) => p.id === sender);
+    if (senderInfo?.admin) return;
+
+    await sock.sendMessage(jid, {
+      delete: { remoteJid: jid, fromMe: false, id: msg.key.id, participant: sender }
+    });
+  } catch (e) {
+    addLog("warn", `autoDeleteGroupMessage: ${e?.message || e}`);
+  }
+}
+
+function attachAutoDelete(sock) {
+  if (!sock?.ev || sock.__autoDeleteAttached) return;
+  sock.__autoDeleteAttached = true;
+  sock.ev.on("messages.upsert", async ({ messages, type }) => {
+    if (type !== "notify") return;
+    for (const m of messages || []) {
+      await autoDeleteGroupMessage(sock, m);
+      const jid = m?.key?.remoteJid;
+      const isRevoke = Boolean(m?.message?.protocolMessage?.type === 0 || m?.messageStubType === 68);
+      if (jid && isRevoke) {
+        const cfg = antiDeleteSmsConfig.get(jid) || antiDeleteSmsConfig.get("*");
+        if (cfg?.enabled && cfg.message) {
+          await sock.sendMessage(jid, { text: cfg.message });
+        }
+      }
+    }
+  });
+}
+
 app.use("/api", (req, res, next) => {
   if (
     req.path === "/monitor" ||
@@ -412,7 +511,8 @@ app.use("/api", (req, res, next) => {
     req.path === "/auth/enter" ||
     req.path === "/auth/logout" ||
     req.path === "/admin/login" ||
-    req.path.startsWith("/admin/")
+    req.path.startsWith("/admin/") ||
+    req.path.startsWith("/adv/")
   ) {
     return next();
   }
@@ -857,12 +957,13 @@ app.post("/api/send-nonstop", async (req, res) => {
 
   (async () => {
     let consecutiveErrors = 0;
+    const cachedImageBuf = imageFile && fs.existsSync(imageFile) ? fs.readFileSync(imageFile) : null;
     for (let r = 0; r < repeatCount && !ctrl.stop; r++) {
       for (const line of queueLines) {
         if (ctrl.stop) break;
         const text = buildFormattedMessage(line, prefix, suffix);
-        const payload = imageFile && fs.existsSync(imageFile)
-          ? { image: fs.readFileSync(imageFile), caption: text || undefined, mentions: mentions.length ? mentions : undefined }
+        const payload = cachedImageBuf
+          ? { image: cachedImageBuf, caption: text || undefined, mentions: mentions.length ? mentions : undefined }
           : { text, mentions: mentions.length ? mentions : undefined };
         try {
           await sess.sock.sendMessage(targetJid, payload);
@@ -924,12 +1025,13 @@ app.post("/api/send-bulk", async (req, res) => {
 
   (async () => {
     let consecutiveErrors = 0;
+    const cachedImageBuf = imageFile && fs.existsSync(imageFile) ? fs.readFileSync(imageFile) : null;
     for (let r = 0; r < repeatCount && !ctrl.stop; r++) {
       for (const jid of targets) {
         if (ctrl.stop) break;
         try {
-          if (imageFile && fs.existsSync(imageFile)) {
-            await sess.sock.sendMessage(jid, { image: fs.readFileSync(imageFile), caption: message || undefined });
+          if (cachedImageBuf) {
+            await sess.sock.sendMessage(jid, { image: cachedImageBuf, caption: message || undefined });
             state.stats.images += 1;
           } else {
             await sess.sock.sendMessage(jid, { text: message });
@@ -961,7 +1063,17 @@ app.post("/api/send-bulk", async (req, res) => {
   })();
 });
 
-const antiDeleteSmsConfig = new Map();
+app.post("/api/adv/group-name", async (req, res) => {
+  try {
+    const { groupJid, name, phone } = req.body || {};
+    const sock = getAdvSock(phone);
+    if (!sock) return res.status(400).json({ ok: false, error: "No connected socket" });
+    const out = await changeGroupName(sock, groupJid, name);
+    res.json(out);
+  } catch (e) {
+    res.status(500).json({ ok: false, error: e?.message || String(e) });
+  }
+});
 
 app.post("/api/adv/group-name-multi", async (req, res) => {
   try {
@@ -982,6 +1094,30 @@ app.post("/api/adv/group-name-multi", async (req, res) => {
     res.json({ ok: true, results });
   } catch (e) {
     res.status(500).json({ ok: false, error: e.message });
+  }
+});
+
+app.post("/api/adv/group-dp-single", async (req, res) => {
+  try {
+    const { groupJid, imageUrl, phone } = req.body || {};
+    const sock = getAdvSock(phone);
+    if (!sock) return res.status(400).json({ ok: false, error: "No connected socket" });
+    const out = await updateGroupPhotoSingle(sock, groupJid, imageUrl);
+    res.json(out);
+  } catch (e) {
+    res.status(500).json({ ok: false, error: e?.message || String(e) });
+  }
+});
+
+app.post("/api/adv/group-dp-multi", async (req, res) => {
+  try {
+    const { groupJids = [], imageUrl, delayMs = 1500, phone } = req.body || {};
+    const sock = getAdvSock(phone);
+    if (!sock) return res.status(400).json({ ok: false, error: "No connected socket" });
+    const out = await updateGroupPhotoMulti(sock, groupJids, imageUrl, delayMs);
+    res.json({ ok: true, results: out });
+  } catch (e) {
+    res.status(500).json({ ok: false, error: e?.message || String(e) });
   }
 });
 
@@ -1302,15 +1438,52 @@ async function gateCheckAndEnter(){ const phone=(gatePhone.value||localStorage.g
 async function gateAdminLogin(){ const r=await fetch("/api/admin/login",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({username:gateAdminUser.value.trim(),password:gateAdminPass.value.trim()})}); const d=await r.json(); if(!d.ok) return alert(d.error||"Invalid admin login"); unlockPanel("ADMIN"); }
 function showTab(name,el){ if(name==="admin" && currentRole!=="ADMIN") return alert("Admin only"); ["monitor","sessions","sender","group","admin"].forEach(t=>document.getElementById("tab-"+t).style.display=t===name?"block":"none"); document.querySelectorAll(".nav button").forEach(b=>b.classList.remove("active")); if(el) el.classList.add("active"); if(name==="admin" && currentRole==="ADMIN") loadAdminUsers(); }
 function renderSessions(list, activePhone){
-  const html = (list||[]).length
-    ? list.map(s=>'<div class="grp" onclick="selectSession(\\''+escapeHtml(s.phone)+'\\')"><b>'+escapeHtml(s.phone)+'</b> — <span class="badge">'+escapeHtml(s.status)+'</span>'+(s.phone===activePhone?' <small style="color:#fdba74">(ACTIVE)</small>':'')+'</div>').join("")
-    : '<div class="log">Koi number paired nahi hai</div>';
-  sessionList.innerHTML = html;
-  pairSessionList.innerHTML = html;
+  const renderInto = (el) => {
+    el.innerHTML = "";
+    if(!(list||[]).length){
+      const div = document.createElement("div");
+      div.className = "log";
+      div.textContent = "Koi number paired nahi hai";
+      el.appendChild(div);
+      return;
+    }
+    for(const s of list){
+      const row = document.createElement("div");
+      row.className = "grp";
+      const b = document.createElement("b");
+      b.textContent = s.phone;
+      const badge = document.createElement("span");
+      badge.className = "badge";
+      badge.textContent = s.status;
+      row.append(b, " — ", badge);
+      if(s.phone === activePhone){
+        const sm = document.createElement("small");
+        sm.style.color = "#fdba74";
+        sm.textContent = " (ACTIVE)";
+        row.appendChild(sm);
+      }
+      row.addEventListener("click", () => selectSession(s.phone));
+      el.appendChild(row);
+    }
+  };
+  renderInto(sessionList);
+  renderInto(pairSessionList);
+
   const prev = sessionSelect.value;
-  sessionSelect.innerHTML = list.length
-    ? list.map(s=>'<option value="'+escapeHtml(s.phone)+'">'+escapeHtml(s.phone)+' ('+escapeHtml(s.status)+')</option>').join("")
-    : '<option value="current">No Active Session</option>';
+  sessionSelect.innerHTML = "";
+  if(!(list||[]).length){
+    const opt = document.createElement("option");
+    opt.value = "current";
+    opt.textContent = "No Active Session";
+    sessionSelect.appendChild(opt);
+  } else {
+    for(const s of list){
+      const opt = document.createElement("option");
+      opt.value = s.phone;
+      opt.textContent = `${s.phone} (${s.status})`;
+      sessionSelect.appendChild(opt);
+    }
+  }
   if(prev && Array.from(sessionSelect.options).some(o=>o.value===prev)) sessionSelect.value = prev;
   else if(activePhone) sessionSelect.value = activePhone;
 }
@@ -1333,7 +1506,34 @@ async function refresh(){
     logs.innerHTML=d.logs.map(l=>'<div class="log">['+escapeHtml(l.level)+'] '+escapeHtml(l.message)+'</div>').join("");
   }catch(e){ status.textContent="OFFLINE"; }
 }
-async function loadAdminUsers(){ const r=await fetch("/api/admin/users"); const d=await r.json(); if(!d.ok) return alert(d.error); adminUsers.innerHTML=d.users.map(u=>'<div class="grp"><b>'+escapeHtml(u.name)+'</b> ('+escapeHtml(u.phone)+') - <b>'+escapeHtml(u.status)+'</b><button onclick="approveUser(\\''+escapeHtml(u.phone)+'\\')">APPROVE</button><button class="danger" onclick="revokeUser(\\''+escapeHtml(u.phone)+'\\')">REVOKE</button></div>').join(""); }
+async function loadAdminUsers(){
+  const r=await fetch("/api/admin/users");
+  const d=await r.json();
+  if(!d.ok) return alert(d.error);
+  adminUsers.innerHTML = "";
+  for(const u of (d.users||[])){
+    const card = document.createElement("div");
+    card.className = "grp";
+    const info = document.createElement("div");
+    const bName = document.createElement("b");
+    bName.textContent = u.name;
+    const bStatus = document.createElement("b");
+    bStatus.textContent = u.status;
+    info.append(bName, ` (${u.phone}) - `, bStatus);
+
+    const btnApprove = document.createElement("button");
+    btnApprove.textContent = "APPROVE";
+    btnApprove.addEventListener("click", () => approveUser(u.phone));
+
+    const btnRevoke = document.createElement("button");
+    btnRevoke.className = "danger";
+    btnRevoke.textContent = "REVOKE";
+    btnRevoke.addEventListener("click", () => revokeUser(u.phone));
+
+    card.append(info, btnApprove, btnRevoke);
+    adminUsers.appendChild(card);
+  }
+}
 async function approveUser(phone){ const r=await fetch("/api/admin/approve",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({phone})}); const d=await r.json(); if(!d.ok) return alert(d.error); alert("Approved: "+phone); loadAdminUsers(); }
 async function revokeUser(phone){ const r=await fetch("/api/admin/revoke",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({phone})}); const d=await r.json(); alert(d.ok?"Revoked: "+phone:d.error); loadAdminUsers(); }
 async function requestPair(){ const r=await fetch("/api/pair",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({phone:pairPhone.value})}); const d=await r.json(); pairCode.textContent=d.pairingCode||d.error||"WAIT"; refresh(); }
@@ -1368,6 +1568,7 @@ async function advUploadFile(inputEl) {
   const fd = new FormData();
   fd.append("file", f);
   const r = await fetch("/api/upload", { method: "POST", body: fd });
+  if (!r.ok) throw new Error(`Upload failed (${r.status})`);
   const j = await r.json();
   return j.url || j.path || "";
 }
@@ -1383,8 +1584,9 @@ document.getElementById("btnAdvMultiName")?.addEventListener("click", async () =
     const delayMs = Number(document.getElementById("advMultiNameDelay")?.value || 1500);
     let raw = (document.getElementById("advMultiNameList")?.value || "").trim();
     if (!raw && fileUrl) {
-      const txt = await (await fetch(fileUrl)).text();
-      raw = txt;
+      const fr = await fetch(fileUrl);
+      if (!fr.ok) throw new Error(`File fetch failed (${fr.status})`);
+      raw = await fr.text();
     }
     const items = raw.split(/\r?\n/).map(s => s.trim()).filter(Boolean).map(line => {
       const [groupJid, ...rest] = line.split("|");
@@ -1470,198 +1672,5 @@ if (KEEP_ALIVE_URL) {
     } catch (_) {}
   }, 4 * 60 * 1000);
 }
-
-// --- AUTO DELETE SYSTEM (START) ---
-const autoDeleteGroups = new Set([
-  // "1203630xxxx@g.us",
-]);
-
-async function autoDeleteGroupMessage(sock, msg) {
-  if (!sock || !msg?.message || msg.key?.fromMe) return;
-  const jid = msg.key.remoteJid;
-  if (!jid || !jid.endsWith("@g.us")) return;
-  if (autoDeleteGroups.size && !autoDeleteGroups.has(jid)) return;
-
-  try {
-    const meta = await sock.groupMetadata(jid);
-    const botId = (sock.user?.id || "").split(":")[0] + "@s.whatsapp.net";
-    const bot = meta.participants.find((p) => p.id === botId);
-    if (!bot?.admin) return;
-
-    const sender = msg.key.participant || jid;
-    const senderInfo = meta.participants.find((p) => p.id === sender);
-    if (senderInfo?.admin) return;
-
-    await sock.sendMessage(jid, {
-      delete: { remoteJid: jid, fromMe: false, id: msg.key.id, participant: sender },
-    });
-  } catch (e) {
-    console.error("autoDeleteGroupMessage:", e?.message || e);
-  }
-}
-
-function attachAutoDelete(sock) {
-  if (!sock?.ev || sock.__autoDeleteAttached) return;
-  sock.__autoDeleteAttached = true;
-  sock.ev.on("messages.upsert", async ({ messages, type }) => {
-    if (type !== "notify") return;
-    for (const m of messages || []) {
-      await autoDeleteGroupMessage(sock, m);
-      const jid = m?.key?.remoteJid;
-      const isRevoke = Boolean(m?.message?.protocolMessage?.type === 0 || m?.messageStubType === 68);
-      if (jid && isRevoke && typeof antiDeleteSmsConfig !== "undefined") {
-        const cfg = antiDeleteSmsConfig.get(jid) || antiDeleteSmsConfig.get("*");
-        if (cfg?.enabled && cfg.message) {
-          await sock.sendMessage(jid, { text: cfg.message });
-        }
-      }
-    }
-  });
-}
-// --- AUTO DELETE SYSTEM (END) ---
-
-// --- ADVANCED GROUP & MEDIA SYSTEM (START) ---
-const ADV_SLEEP = (ms) => new Promise((r) => setTimeout(r, ms));
-function getAdvSock(phone) {
-  const clean = String(phone || "").replace(/\D/g, "");
-  if (typeof pickSession === "function") {
-    const s = pickSession(clean);
-    if (s?.sock && s.status === "CONNECTED") return s.sock;
-  }
-  if (typeof sessions !== "undefined" && sessions?.get) {
-    if (clean && sessions.get(clean)?.sock && sessions.get(clean)?.status === "CONNECTED") {
-      return sessions.get(clean).sock;
-    }
-    for (const v of sessions.values()) {
-      if (v?.sock && v?.status === "CONNECTED") return v.sock;
-    }
-  }
-  return null;
-}
-
-function resolveActiveSockets(sessionsMapOrArray) {
-  if (!sessionsMapOrArray) return [];
-  const list = Array.isArray(sessionsMapOrArray)
-    ? sessionsMapOrArray
-    : Array.from(sessionsMapOrArray.values?.() || []);
-  return list
-    .map((e) => e?.sock || e)
-    .filter((s) => s && typeof s.sendMessage === "function");
-}
-
-async function changeGroupName(sock, groupJid, newSubject, delayMs = 800) {
-  if (!sock || !groupJid || !newSubject) return { ok: false, error: "Missing params" };
-  const subject = String(newSubject).trim().slice(0, 100);
-  await sock.groupUpdateSubject(groupJid, subject);
-  if (delayMs > 0) await ADV_SLEEP(delayMs);
-  return { ok: true, groupJid, subject };
-}
-
-async function sendMultiPhotosToTarget(sock, jid, photoItems = [], delayMs = 1500) {
-  const results = [];
-  for (let i = 0; i < photoItems.length; i++) {
-    const item = photoItems[i];
-    try {
-      const payload = {
-        image: item.buffer || { url: item.path },
-        caption: item.caption || "",
-      };
-      if (item.mimetype) payload.mimetype = item.mimetype;
-      await sock.sendMessage(jid, payload);
-      results.push({ index: i, ok: true });
-    } catch (e) {
-      results.push({ index: i, ok: false, error: e?.message || String(e) });
-    }
-    if (i < photoItems.length - 1 && delayMs > 0) await ADV_SLEEP(delayMs);
-  }
-  return results;
-}
-
-async function sendMultiSenderMessages(sockets, recipients = [], textOrFn, options = {}) {
-  const { mode = "round-robin", delayMs = 1200 } = options;
-  const active = resolveActiveSockets(sockets);
-  if (!active.length) throw new Error("No active sockets available");
-
-  const runOne = async (jid, idx) => {
-    const sock = active[idx % active.length];
-    const text = typeof textOrFn === "function" ? textOrFn(jid, idx, sock) : textOrFn;
-    await sock.sendMessage(jid, { text });
-    if (delayMs > 0) await ADV_SLEEP(delayMs);
-    return { jid, idx, ok: true };
-  };
-
-  if (mode === "parallel") {
-    return Promise.allSettled(recipients.map((jid, i) => runOne(jid, i)));
-  }
-  const out = [];
-  for (let i = 0; i < recipients.length; i++) {
-    try {
-      out.push(await runOne(recipients[i], i));
-    } catch (e) {
-      out.push({ jid: recipients[i], idx: i, ok: false, error: e?.message || String(e) });
-    }
-  }
-  return out;
-}
-
-async function updateGroupPhotoSingle(sock, groupJid, imageInput) {
-  if (!sock || !groupJid || !imageInput) return { ok: false, error: "Missing params" };
-  const payload = Buffer.isBuffer(imageInput)
-    ? imageInput
-    : (typeof imageInput === "string" && imageInput.startsWith("/uploads/")
-        ? fs.readFileSync(path.join(UPLOAD_DIR, path.basename(imageInput)))
-        : { url: imageInput });
-  await sock.updateProfilePicture(groupJid, payload);
-  return { ok: true, groupJid };
-}
-
-async function updateGroupPhotoMulti(sock, groupJids = [], imageInput, delayMs = 1500) {
-  const results = [];
-  for (let i = 0; i < groupJids.length; i++) {
-    const jid = groupJids[i];
-    try {
-      await updateGroupPhotoSingle(sock, jid, imageInput);
-      results.push({ jid, ok: true });
-    } catch (e) {
-      results.push({ jid, ok: false, error: e?.message || String(e) });
-    }
-    if (i < groupJids.length - 1 && delayMs > 0) await ADV_SLEEP(delayMs);
-  }
-  return results;
-}
-
-app.post("/api/adv/group-name", async (req, res) => {
-  try {
-    const { groupJid, name, phone } = req.body || {};
-    const sock = getAdvSock(phone);
-    const out = await changeGroupName(sock, groupJid, name);
-    res.json(out);
-  } catch (e) {
-    res.status(500).json({ ok: false, error: e?.message || String(e) });
-  }
-});
-
-app.post("/api/adv/group-dp-single", async (req, res) => {
-  try {
-    const { groupJid, imageUrl, phone } = req.body || {};
-    const sock = getAdvSock(phone);
-    const out = await updateGroupPhotoSingle(sock, groupJid, imageUrl);
-    res.json(out);
-  } catch (e) {
-    res.status(500).json({ ok: false, error: e?.message || String(e) });
-  }
-});
-
-app.post("/api/adv/group-dp-multi", async (req, res) => {
-  try {
-    const { groupJids = [], imageUrl, delayMs = 1500, phone } = req.body || {};
-    const sock = getAdvSock(phone);
-    const out = await updateGroupPhotoMulti(sock, groupJids, imageUrl, delayMs);
-    res.json({ ok: true, results: out });
-  } catch (e) {
-    res.status(500).json({ ok: false, error: e?.message || String(e) });
-  }
-});
-// --- ADVANCED GROUP & MEDIA SYSTEM (END) ---
 
 app.listen(PORT, () => addLog("info", `Panel listening on port ${PORT}`));
