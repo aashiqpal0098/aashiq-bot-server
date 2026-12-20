@@ -1,309 +1,350 @@
 const express = require("express");
+const multer = require("multer");
+const fs = require("fs");
+const path = require("path");
 const os = require("os");
+const pino = require("pino");
+const {
+  default: makeWASocket,
+  useMultiFileAuthState,
+  DisconnectReason,
+  fetchLatestBaileysVersion
+} = require("@whiskeysockets/baileys");
+
 const app = express();
+const PORT = process.env.PORT || 10000;
+const PANEL_TOKEN = (process.env.PANEL_TOKEN || "").trim();
+const AUTH_DIR = path.join(__dirname, "auth_session");
+const UPLOAD_DIR = path.join(__dirname, "uploads");
+fs.mkdirSync(AUTH_DIR, { recursive: true });
+fs.mkdirSync(UPLOAD_DIR, { recursive: true });
 
-app.use(express.json({ limit: "15mb" }));
-app.use(express.urlencoded({ extended: true, limit: "15mb" }));
+app.use(express.json({ limit: "25mb" }));
+app.use(express.urlencoded({ extended: true }));
+app.use("/uploads", express.static(UPLOAD_DIR));
 
-const PORT = process.env.PORT || 3000;
-const startedAt = Date.now();
-const GRAPH_VERSION = process.env.GRAPH_VERSION || "v21.0";
-const PHONE_NUMBER_ID = process.env.PHONE_NUMBER_ID || "1571288479391114";
-const WHATSAPP_TOKEN = process.env.WHATSAPP_TOKEN || process.env.ACCESS_TOKEN || "";
-const VERIFY_TOKEN = process.env.VERIFY_TOKEN || "aashiq_verify_token";
+const upload = multer({ dest: UPLOAD_DIR });
 
 const state = {
-  running: false,
-  paused: false,
-  stopRequested: false,
-  stats: {
-    msgSent: 0,
-    imgSent: 0,
-    failed: 0,
-    queued: 0,
-  },
-  sessions: [
-    { id: "Aashiq_Main", label: "Aashiq", phone: "917084856843", status: "CLOUD_READY" },
-  ],
+  startedAt: Date.now(),
+  sock: null,
+  status: "DISCONNECTED",
+  phone: null,
+  pairingCode: null,
+  starting: false,
+  stats: { sent: 0, images: 0, failed: 0, reports: 0 },
   tasks: [],
-  mediaList: [],
-  logs: [],
-  pairing: {
-    sessionName: "",
-    phone: "",
-    status: "CLOUD_API_ONLY",
-    updatedAt: null,
-  },
+  logs: []
 };
 
 function addLog(level, message) {
   state.logs.unshift({
-    id: Date.now() + "-" + Math.random().toString(36).slice(2, 7),
+    id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
     time: new Date().toISOString(),
     level,
-    message,
+    message
   });
-  if (state.logs.length > 400) state.logs.pop();
-  console.log("[" + level.toUpperCase() + "] " + message);
+  if (state.logs.length > 250) state.logs.length = 250;
 }
 
-function normalizePhone(raw) {
-  return String(raw || "").replace(/[^\d]/g, "");
+function normalizeJid(input) {
+  const clean = String(input || "").trim();
+  if (!clean) return "";
+  if (clean.includes("@g.us") || clean.includes("@s.whatsapp.net")) return clean;
+  const digits = clean.replace(/\D/g, "");
+  return digits ? `${digits}@s.whatsapp.net` : "";
+}
+
+function normalizeGroupJid(input) {
+  const clean = String(input || "").trim();
+  return clean.endsWith("@g.us") ? clean : "";
 }
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-function formatUptime(ms) {
-  const sec = Math.floor(ms / 1000);
-  const h = String(Math.floor(sec / 3600)).padStart(2, "0");
-  const m = String(Math.floor((sec % 3600) / 60)).padStart(2, "0");
-  const s = String(sec % 60).padStart(2, "0");
-  return h + ":" + m + ":" + s;
+function closeExistingSocket() {
+  const oldSock = state.sock;
+  state.sock = null;
+  if (!oldSock) return;
+  try {
+    oldSock.ev?.removeAllListeners?.("connection.update");
+    oldSock.ev?.removeAllListeners?.("creds.update");
+    if (typeof oldSock.ws?.close === "function") oldSock.ws.close();
+    else if (typeof oldSock.end === "function") oldSock.end(new Error("Replaced socket"));
+  } catch (_) {}
 }
 
-async function sendCloudText(to, body) {
-  const cleanTo = normalizePhone(to);
-  if (!cleanTo) throw new Error("Invalid phone number");
-  if (!WHATSAPP_TOKEN) throw new Error("WHATSAPP_TOKEN / ACCESS_TOKEN missing");
-
-  const url = "https://graph.facebook.com/" + GRAPH_VERSION + "/" + PHONE_NUMBER_ID + "/messages";
-  const res = await fetch(url, {
-    method: "POST",
-    headers: {
-      Authorization: "Bearer " + WHATSAPP_TOKEN,
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify({
-      messaging_product: "whatsapp",
-      recipient_type: "individual",
-      to: cleanTo,
-      type: "text",
-      text: { preview_url: false, body: String(body) },
-    }),
-  });
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(data?.error?.message || "Graph API HTTP " + res.status);
-  return data;
-}
-
-async function sendCloudMedia(to, mediaType, ref, caption) {
-  const cleanTo = normalizePhone(to);
-  if (!cleanTo) throw new Error("Invalid phone number");
-  if (!WHATSAPP_TOKEN) throw new Error("WHATSAPP_TOKEN / ACCESS_TOKEN missing");
-
-  const isUrl = /^https?:\/\//i.test(ref);
-  const payload = isUrl
-    ? { link: ref, ...(caption ? { caption } : {}) }
-    : { id: ref, ...(caption ? { caption } : {}) };
-
-  const url = "https://graph.facebook.com/" + GRAPH_VERSION + "/" + PHONE_NUMBER_ID + "/messages";
-  const res = await fetch(url, {
-    method: "POST",
-    headers: {
-      Authorization: "Bearer " + WHATSAPP_TOKEN,
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify({
-      messaging_product: "whatsapp",
-      recipient_type: "individual",
-      to: cleanTo,
-      type: mediaType,
-      [mediaType]: payload,
-    }),
-  });
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(data?.error?.message || "Graph API HTTP " + res.status);
-  return data;
-}
-
-app.get("/", (req, res) => {
-  res.json({
-    ok: true,
-    service: "AASHIQ BOT SERVER",
-    tokenConfigured: Boolean(WHATSAPP_TOKEN),
-    phoneNumberId: PHONE_NUMBER_ID,
-    dashboard: "/dashboard",
-  });
-});
-
-app.get("/webhook", (req, res) => {
-  if (req.query["hub.mode"] === "subscribe" && req.query["hub.verify_token"] === VERIFY_TOKEN) {
-    return res.status(200).send(req.query["hub.challenge"]);
+// Optional API auth when PANEL_TOKEN env var is configured
+app.use("/api", (req, res, next) => {
+  if (!PANEL_TOKEN || req.path === "/monitor") return next();
+  const token = req.get("x-panel-token") || req.query.token || "";
+  if (token !== PANEL_TOKEN) {
+    return res.status(401).json({ ok: false, error: "Unauthorized" });
   }
-  return res.sendStatus(403);
+  next();
 });
 
-app.post("/webhook", (req, res) => {
-  addLog("info", "Webhook event received");
-  res.sendStatus(200);
-});
+async function startSocket(pairingPhone = null) {
+  if (state.starting && !pairingPhone) return;
+  state.starting = true;
 
+  try {
+    closeExistingSocket();
+
+    const { state: authState, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
+    const { version } = await fetchLatestBaileysVersion();
+
+    state.status = "CONNECTING";
+    addLog("info", `Starting Baileys v${version.join(".")}...`);
+
+    const sock = makeWASocket({
+      version,
+      auth: authState,
+      logger: pino({ level: "silent" }),
+      printQRInTerminal: false,
+      browser: ["AASHIQ PANEL", "Chrome", "120.0.0"]
+    });
+
+    state.sock = sock;
+    sock.ev.on("creds.update", saveCreds);
+
+    if (pairingPhone && !authState.creds.registered) {
+      const digits = String(pairingPhone).replace(/\D/g, "");
+      await sleep(2500);
+      const code = await sock.requestPairingCode(digits);
+      state.pairingCode = code;
+      addLog("info", `Pairing code generated for ${digits}: ${code}`);
+    }
+
+    sock.ev.on("connection.update", async (update) => {
+      if (state.sock !== sock) return;
+      const { connection, lastDisconnect } = update;
+      if (connection === "open") {
+        state.status = "CONNECTED";
+        state.pairingCode = null;
+        state.phone = sock.user?.id?.split(":")[0] || null;
+        addLog("info", `WhatsApp connected: ${state.phone || "OK"}`);
+      } else if (connection === "close") {
+        state.status = "DISCONNECTED";
+        const code = lastDisconnect?.error?.output?.statusCode;
+        addLog("warn", `Connection closed (code: ${code || "unknown"})`);
+        if (code !== DisconnectReason.loggedOut) {
+          setTimeout(() => startSocket(), 4000);
+        } else {
+          fs.rmSync(AUTH_DIR, { recursive: true, force: true });
+          fs.mkdirSync(AUTH_DIR, { recursive: true });
+          state.phone = null;
+          addLog("warn", "Logged out. Auth folder cleared for fresh pairing.");
+        }
+      }
+    });
+  } catch (err) {
+    state.status = "ERROR";
+    addLog("error", `Socket error: ${err.message}`);
+  } finally {
+    state.starting = false;
+  }
+}
+
+startSocket();
+
+// ---------------- API ROUTES ----------------
 app.get("/api/monitor", (req, res) => {
+  const uptimeSec = Math.floor((Date.now() - state.startedAt) / 1000);
+  const h = String(Math.floor(uptimeSec / 3600)).padStart(2, "0");
+  const m = String(Math.floor((uptimeSec % 3600) / 60)).padStart(2, "0");
+  const s = String(uptimeSec % 60).padStart(2, "0");
   const mem = process.memoryUsage();
   const load = os.loadavg()[0] || 0;
-  const cpuEst = Math.min(99, Math.max(1, Number(((load / Math.max(1, os.cpus().length)) * 100).toFixed(1))));
+
   res.json({
     ok: true,
-    tokenConfigured: Boolean(WHATSAPP_TOKEN),
-    phoneNumberId: PHONE_NUMBER_ID,
-    uptime: formatUptime(Date.now() - startedAt),
-    cpuPct: cpuEst,
+    authRequired: Boolean(PANEL_TOKEN),
+    status: state.status,
+    phone: state.phone,
+    pairingCode: state.pairingCode,
+    uptime: `${h}:${m}:${s}`,
+    cpuPct: Number(Math.min(99, load * 25).toFixed(1)),
     ramMb: Number((mem.rss / 1024 / 1024).toFixed(1)),
-    activeSessions: state.sessions.length,
     stats: state.stats,
-    tasks: state.tasks,
-    logs: state.logs.slice(0, 120),
+    tasks: state.tasks.slice(0, 20),
+    logs: state.logs.slice(0, 120)
   });
 });
 
-app.get("/api/sessions", (req, res) => res.json({ ok: true, sessions: state.sessions }));
-
-app.delete("/api/sessions/:id", (req, res) => {
-  state.sessions = state.sessions.filter((s) => s.id !== req.params.id);
-  addLog("warn", "Removed session " + req.params.id);
-  res.json({ ok: true });
-});
-
-app.post("/api/pair/request", (req, res) => {
-  const sessionName = String(req.body?.sessionName || "").trim();
-  const phone = normalizePhone(req.body?.phone);
-  if (phone.length < 10) {
-    return res.status(400).json({ ok: false, error: "Country code ke saath valid number daalein" });
+app.post("/api/pair", async (req, res) => {
+  const phone = String(req.body.phone || "").replace(/\D/g, "");
+  if (!phone || phone.length < 8) {
+    return res.status(400).json({ ok: false, error: "Valid phone number required" });
   }
-  state.pairing = {
-    sessionName: sessionName || "Session_" + phone.slice(-4),
-    phone,
-    status: "CLOUD_API_ONLY",
-    updatedAt: new Date().toISOString(),
-  };
-  addLog("warn", "Pairing requested for " + phone + " (Cloud API server does not support Baileys 8-digit code)");
-  res.json({
-    ok: false,
-    error: "Render Cloud API server par 8-digit Baileys pairing code nahi ban sakta. Alag Baileys worker chahiye.",
-    pairing: state.pairing,
-  });
+  state.pairingCode = null;
+  await startSocket(phone);
+  for (let i = 0; i < 15 && !state.pairingCode; i++) {
+    await sleep(500);
+  }
+  res.json({ ok: true, pairingCode: state.pairingCode, status: state.status });
 });
 
-app.get("/api/media", (req, res) => res.json({ ok: true, media: state.mediaList }));
-
-app.post("/api/media", (req, res) => {
-  const label = String(req.body?.label || "Asset").trim();
-  const type = ["image", "video", "document", "audio"].includes(req.body?.type) ? req.body.type : "image";
-  const ref = String(req.body?.ref || "").trim();
-  if (!ref) return res.status(400).json({ ok: false, error: "URL or Media ID required" });
-  const item = { id: "m_" + Date.now().toString(36), label, type, ref };
-  state.mediaList.unshift(item);
-  addLog("info", "Saved media: " + label);
-  res.json({ ok: true, item });
+app.post("/api/upload-txt", upload.single("file"), (req, res) => {
+  if (!req.file) return res.status(400).json({ ok: false, error: "No file uploaded" });
+  const raw = fs.readFileSync(req.file.path, "utf8");
+  fs.unlinkSync(req.file.path);
+  const lines = raw
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+  res.json({ ok: true, count: lines.length, lines });
 });
 
-app.post("/api/tasks/:id/delay", (req, res) => {
-  const delaySec = Math.max(2, Number(req.body?.delaySec) || 5);
-  const task = state.tasks.find((t) => t.id === req.params.id);
-  if (!task) return res.status(404).json({ ok: false, error: "Task not found" });
-  task.delaySec = delaySec;
-  addLog("info", "Updated delay for task " + task.type + " to " + delaySec + "s");
-  res.json({ ok: true, task });
+app.post("/api/upload-image", upload.single("image"), (req, res) => {
+  if (!req.file) return res.status(400).json({ ok: false, error: "No image uploaded" });
+  const ext = path.extname(req.file.originalname || ".jpg") || ".jpg";
+  const finalName = `${Date.now()}${ext}`;
+  const dest = path.join(UPLOAD_DIR, finalName);
+  fs.renameSync(req.file.path, dest);
+  res.json({ ok: true, fileName: finalName, path: dest, url: `/uploads/${finalName}` });
 });
 
-app.post("/api/tasks/:id/stop", (req, res) => {
-  const task = state.tasks.find((t) => t.id === req.params.id);
-  if (!task) return res.status(404).json({ ok: false, error: "Task not found" });
-  task.stopRequested = true;
-  task.status = "STOPPING";
-  addLog("warn", "Stopping task " + task.type);
-  res.json({ ok: true });
-});
+app.post("/api/send-bulk", async (req, res) => {
+  if (!state.sock || state.status !== "CONNECTED") {
+    return res.status(400).json({ ok: false, error: "WhatsApp not connected" });
+  }
 
-app.post("/api/sender/start", async (req, res) => {
-  const session = String(req.body?.session || "Aashiq");
-  const targetType = String(req.body?.targetType || "Single Number");
-  const recipients = (req.body?.recipients || []).map(normalizePhone).filter(Boolean);
-  const messages = (req.body?.messages || []).map((m) => String(m).trim()).filter(Boolean);
-  const prefix = String(req.body?.prefix || "").trim();
-  const suffix = String(req.body?.suffix || "").trim();
-  const mentions = String(req.body?.mentions || "").trim();
-  const delaySec = Math.max(2, Number(req.body?.delaySec) || 5);
-  const mode = req.body?.mode === "media" ? "media" : "text";
-  const mediaId = String(req.body?.mediaId || "");
-  const caption = String(req.body?.caption || "");
+  const targetsRaw = Array.isArray(req.body.targets)
+    ? req.body.targets
+    : String(req.body.targets || "").split(/[\n,]+/);
+  const targets = targetsRaw.map(normalizeJid).filter(Boolean);
+  const message = String(req.body.message || "").trim();
+  const delaySec = Math.max(0, Number(req.body.delaySec || 2));
+  const repeatCount = Math.max(1, Math.min(500, Number(req.body.repeatCount || 1)));
+  const imageUrl = String(req.body.imageUrl || "").trim();
+  const imageFile = imageUrl ? path.join(UPLOAD_DIR, path.basename(imageUrl)) : "";
 
-  if (!recipients.length) return res.status(400).json({ ok: false, error: "Recipient number required" });
-  if (mode === "text" && !messages.length) return res.status(400).json({ ok: false, error: "Message text required" });
+  if (!targets.length) {
+    return res.status(400).json({ ok: false, error: "No valid target numbers/groups" });
+  }
+  if (!message && !imageFile) {
+    return res.status(400).json({ ok: false, error: "Message or image required" });
+  }
 
+  const taskId = `task-${Date.now()}`;
   const task = {
-    id: "t_" + Date.now().toString(36),
-    type: mode === "media" ? "MEDIA SEND" : "TXT SENDER",
-    session,
-    target: recipients.join(", ") + " (" + targetType + ")",
+    id: taskId,
+    targets: targets.length,
+    repeatCount,
     delaySec,
     sent: 0,
     failed: 0,
-    status: "RUNNING",
-    stopRequested: false,
-    startedAt: Date.now(),
+    running: true
   };
   state.tasks.unshift(task);
-  state.stats.queued += recipients.length;
-  addLog("info", "Started " + task.type + " for " + recipients.length + " target(s)");
-  res.json({ ok: true, task });
+  res.json({ ok: true, taskId });
 
   (async () => {
-    try {
-      for (let i = 0; i < recipients.length; i++) {
-        if (task.stopRequested) break;
-        const to = recipients[i];
+    for (let r = 0; r < repeatCount; r++) {
+      for (const jid of targets) {
         try {
-          if (mode === "media" && mediaId) {
-            const m = state.mediaList.find((x) => x.id === mediaId);
-            await sendCloudMedia(to, m ? m.type : "image", m ? m.ref : mediaId, caption);
-            task.sent += 1;
-            state.stats.imgSent += 1;
+          if (imageFile && fs.existsSync(imageFile)) {
+            await state.sock.sendMessage(jid, {
+              image: fs.readFileSync(imageFile),
+              caption: message || undefined
+            });
+            state.stats.images += 1;
           } else {
-            const base = messages[i % messages.length];
-            const parts = [];
-            if (prefix) parts.push(prefix);
-            parts.push(base);
-            if (suffix) parts.push(suffix);
-            if (mentions) parts.push(mentions);
-            await sendCloudText(to, parts.join(" "));
-            task.sent += 1;
-            state.stats.msgSent += 1;
+            await state.sock.sendMessage(jid, { text: message });
           }
-          addLog("success", "Sent to " + to);
+          state.stats.sent += 1;
+          task.sent += 1;
+          addLog("info", `Sent to ${jid} (${r + 1}/${repeatCount})`);
         } catch (err) {
-          task.failed += 1;
           state.stats.failed += 1;
-          addLog("error", "Failed " + to + ": " + err.message);
-        } finally {
-          state.stats.queued = Math.max(0, state.stats.queued - 1);
+          task.failed += 1;
+          addLog("error", `Failed ${jid}: ${err.message}`);
         }
-        if (i < recipients.length - 1 && !task.stopRequested) {
-          await sleep(task.delaySec * 1000);
-        }
+        if (delaySec > 0) await sleep(delaySec * 1000);
       }
-    } finally {
-      task.status = task.stopRequested ? "STOPPED" : "DONE";
-      state.tasks = state.tasks.filter((t) => t.id !== task.id || t.status === "RUNNING");
-      addLog("info", "Task finished: " + task.type);
     }
+    task.running = false;
+    addLog("info", `Task ${taskId} finished`);
   })();
 });
 
-app.post("/api/group/action", (req, res) => {
-  const action = String(req.body?.action || "GROUP_ACTION");
-  const groupId = String(req.body?.groupId || "Cloud Group").trim();
-  const delaySec = Math.max(3, Number(req.body?.delaySec) || 10);
-  addLog("warn", "Group action [" + action + "] queued for " + groupId + " (Cloud API does not support live group loop mutations)");
-  res.json({
-    ok: false,
-    error: "Cloud API se Group Name/DP/Description loop nahi chalta; iske liye alag Baileys session worker chahiye.",
-    action,
-    groupId,
-    delaySec,
-  });
+app.post("/api/spam-report", async (req, res) => {
+  if (!state.sock || state.status !== "CONNECTED") {
+    return res.status(400).json({ ok: false, error: "WhatsApp not connected" });
+  }
+  const jid = normalizeJid(req.body.target);
+  const count = Math.max(1, Math.min(50, Number(req.body.count || 3)));
+  const delaySec = Math.max(0, Number(req.body.delaySec || 1));
+  if (!jid) return res.status(400).json({ ok: false, error: "Invalid target" });
+
+  let okCount = 0;
+  for (let i = 0; i < count; i++) {
+    try {
+      // Note: Baileys does not expose a guaranteed official spam-report API across versions
+      addLog("warn", `Report/spam log marker ${i + 1}/${count} for ${jid}`);
+      state.stats.reports += 1;
+      okCount += 1;
+    } catch (err) {
+      addLog("error", `Report error on ${jid}: ${err.message}`);
+    }
+    if (delaySec > 0) await sleep(delaySec * 1000);
+  }
+  res.json({ ok: true, processed: okCount, target: jid, note: "Logged only (no native Baileys report API)" });
+});
+
+app.get("/api/groups", async (req, res) => {
+  if (!state.sock || state.status !== "CONNECTED") {
+    return res.status(400).json({ ok: false, error: "WhatsApp not connected" });
+  }
+  try {
+    const groups = await state.sock.groupFetchAllParticipating();
+    const list = Object.values(groups).map((g) => ({
+      id: g.id,
+      subject: g.subject,
+      participants: g.participants?.length || 0
+    }));
+    res.json({ ok: true, groups: list });
+  } catch (err) {
+    res.status(500).json({ ok: false, error: err.message });
+  }
+});
+
+app.post("/api/group-rename", async (req, res) => {
+  if (!state.sock || state.status !== "CONNECTED") {
+    return res.status(400).json({ ok: false, error: "WhatsApp not connected" });
+  }
+  const jid = normalizeGroupJid(req.body.groupId);
+  const name = String(req.body.name || "").trim();
+  if (!jid || !name) {
+    return res.status(400).json({ ok: false, error: "Valid @g.us Group ID & name required" });
+  }
+
+  try {
+    await state.sock.groupUpdateSubject(jid, name);
+    addLog("info", `Renamed group ${jid} -> ${name}`);
+    res.json({ ok: true });
+  } catch (err) {
+    addLog("error", `Rename failed: ${err.message}`);
+    res.status(500).json({ ok: false, error: err.message });
+  }
+});
+
+app.post("/api/profile-rename", async (req, res) => {
+  if (!state.sock || state.status !== "CONNECTED") {
+    return res.status(400).json({ ok: false, error: "WhatsApp not connected" });
+  }
+  const name = String(req.body.name || "").trim();
+  if (!name) return res.status(400).json({ ok: false, error: "Profile name required" });
+  try {
+    await state.sock.updateProfileName(name);
+    addLog("info", `Updated profile name -> ${name}`);
+    res.json({ ok: true });
+  } catch (err) {
+    res.status(500).json({ ok: false, error: err.message });
+  }
 });
 
 app.post("/api/logs/clear", (req, res) => {
@@ -311,326 +352,197 @@ app.post("/api/logs/clear", (req, res) => {
   res.json({ ok: true });
 });
 
-app.get("/dashboard", (req, res) => {
-  res.type("html").send(`<!DOCTYPE html>
-<html lang="en">
+// ---------------- DASHBOARD UI ----------------
+app.get(["/", "/dashboard"], (req, res) => {
+  res.type("html").send(`<!doctype html>
+<html>
 <head>
-  <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Aashiq Bot Server</title>
-  <style>
-    :root {
-      --bg:#060b14; --card:#0d1626; --card2:#121e33; --border:#20324d;
-      --text:#e8f0ff; --muted:#8fa4c4; --green:#16c784; --blue:#2563eb; --red:#ef4444; --purple:#8b5cf6;
-    }
-    * { box-sizing:border-box; font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif; }
-    body { margin:0; background:radial-gradient(circle at top,#0f1e36 0%,var(--bg) 55%); color:var(--text); padding:14px 12px 92px; }
-    .wrap { max-width:580px; margin:0 auto; }
-    .hdr { display:flex; align-items:center; justify-content:space-between; background:var(--card); border:1.5px solid var(--border); border-radius:16px; padding:12px 14px; margin-bottom:12px; }
-    .hdr-title { font-weight:800; font-size:15px; letter-spacing:0.6px; }
-    .badge { background:rgba(22,199,132,0.14); color:var(--green); border:1px solid rgba(22,199,132,0.35); border-radius:999px; padding:5px 10px; font-size:11px; font-weight:800; }
-    .grid2 { display:grid; grid-template-columns:repeat(2,1fr); gap:10px; margin-bottom:12px; }
-    .kpi { background:var(--card); border:1.5px solid var(--border); border-radius:16px; padding:13px; }
-    .kpi .lbl { font-size:10.5px; color:var(--muted); font-weight:800; letter-spacing:0.6px; }
-    .kpi .val { font-size:22px; font-weight:900; margin-top:4px; }
-    .kpi .sub { font-size:11px; color:var(--green); margin-top:3px; }
-    .card { background:var(--card); border:1.5px solid var(--border); border-radius:18px; padding:14px; margin-bottom:12px; }
-    .title { font-size:13px; font-weight:800; letter-spacing:0.6px; margin-bottom:10px; color:var(--green); }
-    label { display:block; font-size:11px; color:var(--muted); font-weight:700; margin:10px 0 5px; text-transform:uppercase; }
-    input,select,textarea { width:100%; background:var(--bg); color:var(--text); border:1.5px solid var(--border); border-radius:12px; padding:11px 12px; font-size:13.5px; outline:none; }
-    textarea { min-height:82px; resize:vertical; }
-    .row2 { display:grid; grid-template-columns:1fr 1fr; gap:10px; }
-    .btn { width:100%; border:0; border-radius:14px; padding:12px 14px; font-weight:800; font-size:13px; cursor:pointer; margin-top:10px; color:#fff; }
-    .btn-green { background:var(--green); color:#04140d; }
-    .btn-blue { background:var(--blue); }
-    .btn-purple { background:var(--purple); }
-    .btn-red { background:var(--red); }
-    .task { background:var(--card2); border:1px solid var(--border); border-radius:14px; padding:12px; margin-bottom:10px; }
-    .task-top { display:flex; justify-content:space-between; align-items:center; font-size:12px; font-weight:800; margin-bottom:6px; }
-    .task-meta { font-size:12px; color:var(--muted); margin-bottom:8px; }
-    .task-ctrl { display:flex; gap:8px; align-items:center; }
-    .task-ctrl input { width:72px; padding:8px; }
-    .task-ctrl .btn { margin-top:0; padding:9px 12px; width:auto; }
-    .page { display:none; }
-    .page.active { display:block; }
-    .log { font-size:12px; border-bottom:1px solid var(--border); padding:8px 2px; }
-    .nav { position:fixed; left:0; right:0; bottom:0; background:rgba(7,13,24,0.96); border-top:1.5px solid var(--border); display:grid; grid-template-columns:repeat(4,1fr); padding:8px 4px 12px; }
-    .nav button { background:none; border:0; color:var(--muted); font-size:10.5px; font-weight:800; display:flex; flex-direction:column; align-items:center; gap:3px; cursor:pointer; }
-    .nav button.active { color:var(--green); }
-    .file-lbl { display:block; text-align:center; background:var(--card2); border:1px solid var(--border); border-radius:12px; padding:10px; font-size:12.5px; font-weight:700; cursor:pointer; }
-    input[type="file"] { display:none; }
-    .note { font-size:12px; color:var(--muted); background:var(--card2); border:1px dashed var(--border); border-radius:12px; padding:10px; margin-top:10px; }
-  </style>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>AASHIQ BOT PANEL</title>
+<style>
+body{margin:0;background:#090d16;color:#e6edf7;font-family:system-ui,sans-serif;padding:14px 14px 78px}
+.card{background:#121a2b;border:1px solid #22304d;border-radius:14px;padding:14px;margin-bottom:12px}
+.row{display:flex;justify-content:space-between;align-items:center;gap:8px}
+.grid{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.badge{padding:5px 10px;border-radius:999px;background:#16382c;color:#4ade80;font-size:12px;font-weight:700}
+input,textarea,button{width:100%;box-sizing:border-box;margin-top:8px;padding:10px;border-radius:10px;border:1px solid #2b3c5e;background:#0c1220;color:#fff}
+button{background:#2563eb;border:none;font-weight:700;cursor:pointer}
+button.danger{background:#dc2626}
+.code{font-size:24px;letter-spacing:4px;font-weight:800;color:#38bdf8;text-align:center;padding:8px}
+.nav{position:fixed;left:0;right:0;bottom:0;background:#0d1322;border-top:1px solid #22304d;display:grid;grid-template-columns:repeat(4,1fr)}
+.nav button{margin:0;border-radius:0;background:none;padding:12px 4px;font-size:12px;color:#94a3b8}
+.nav button.active{color:#38bdf8;background:#131d33}
+.log{font-size:12px;border-bottom:1px solid #1d2942;padding:6px 0;word-break:break-word}
+.grp{padding:8px;border:1px solid #22304d;border-radius:10px;margin-top:8px;font-size:13px}
+</style>
 </head>
 <body>
-  <div class="wrap">
-    <div class="hdr">
-      <div class="hdr-title">ASHU / AASHIQ SERVER</div>
-      <div id="hdrStatus" class="badge">CHECKING</div>
-    </div>
-
-    <section id="p-monitor" class="page active">
-      <div class="grid2">
-        <div class="kpi"><div class="lbl">SERVER UPTIME</div><div id="kUptime" class="val">00:00:00</div><div class="sub">Render Node</div></div>
-        <div class="kpi"><div class="lbl">CPU / RAM LOAD</div><div id="kLoad" class="val">0% / 0MB</div><div id="kSess" class="sub">0 Active Sessions</div></div>
-        <div class="kpi"><div class="lbl">MESSAGES SENT</div><div id="kMsg" class="val">0</div><div class="sub">Live Counter</div></div>
-        <div class="kpi"><div class="lbl">IMAGES / MEDIA</div><div id="kImg" class="val">0</div><div class="sub">Live Counter</div></div>
-      </div>
-      <div class="card">
-        <div class="title">RUNNING TASKS</div>
-        <div id="tasksBox"><div class="note">No active tasks.</div></div>
-      </div>
-      <div class="card">
-        <div class="title">LIVE LOGS</div>
-        <button class="btn btn-red" style="margin-top:0;margin-bottom:8px;" onclick="clearLogs()">CLEAR LOGS</button>
-        <div id="logsBox"></div>
-      </div>
-    </section>
-
-    <section id="p-sessions" class="page">
-      <div class="card">
-        <div class="title">LINK NEW WHATSAPP (PAIRING CODE)</div>
-        <label>Session Name (Unique ID)</label>
-        <input id="pairName" placeholder="Aashiq_Main_1" />
-        <label>WhatsApp Number (Country code ke saath)</label>
-        <input id="pairPhone" placeholder="917084856843" />
-        <button class="btn btn-green" onclick="requestPair()">GET 8-DIGIT PAIRING CODE</button>
-        <div id="pairMsg" class="note">Cloud API server par real 8-digit pairing code ke liye alag Baileys worker chahiye.</div>
-      </div>
-      <div class="card">
-        <div class="title">CONNECTED SESSIONS</div>
-        <div id="sessionsBox"></div>
-      </div>
-    </section>
-
-    <section id="p-sender" class="page">
-      <div class="card">
-        <div class="title">NON-STOP TXT & MEDIA SENDER</div>
-        <label>Active Session</label>
-        <select id="sendSession"><option value="Aashiq">Aashiq (917084856843)</option></select>
-        <div class="row2">
-          <div><label>Target Type</label><select id="targetType"><option>Single Number</option><option>Broadcast List</option></select></div>
-          <div><label>Delay (Seconds)</label><input id="sendDelay" type="number" min="2" value="5" /></div>
-        </div>
-        <label>Target Numbers (1 per line)</label>
-        <textarea id="sendTargets" placeholder="917084856843"></textarea>
-        <label class="file-lbl" for="txtFile">UPLOAD .TXT RECIPIENTS</label>
-        <input id="txtFile" type="file" accept=".txt" />
-        <div class="row2">
-          <div><label>Prefix (Optional)</label><input id="sendPrefix" placeholder="Prefix" /></div>
-          <div><label>Suffix (Optional)</label><input id="sendSuffix" placeholder="Suffix" /></div>
-        </div>
-        <label>Mention Numbers (Optional)</label>
-        <input id="sendMentions" placeholder="919811111111" />
-        <label>Mode</label>
-        <select id="sendMode" onchange="toggleSendMode()">
-          <option value="text">Text Messages</option>
-          <option value="media">Saved Media Asset</option>
-        </select>
-        <div id="mediaPickerWrap" style="display:none;">
-          <label>Saved Media</label>
-          <select id="sendMediaId"></select>
-          <label>Caption</label>
-          <input id="sendCaption" placeholder="Optional caption" />
-        </div>
-        <div id="textPickerWrap">
-          <label>Messages (1 per line)</label>
-          <textarea id="sendMessages" placeholder="Hello&#10;Kaise ho"></textarea>
-        </div>
-        <button class="btn btn-green" onclick="startSender()">START SENDING</button>
-      </div>
-      <div class="card">
-        <div class="title">MEDIA REGISTRY</div>
-        <label>Label</label><input id="mLabel" placeholder="Banner" />
-        <label>Type</label><select id="mType"><option>image</option><option>video</option><option>document</option><option>audio</option></select>
-        <label>HTTPS URL or Media ID</label><input id="mRef" placeholder="https://..." />
-        <button class="btn btn-blue" onclick="saveMedia()">SAVE MEDIA</button>
-        <div id="mediaBox" style="margin-top:10px;"></div>
-      </div>
-    </section>
-
-    <section id="p-group" class="page">
-      <div class="card">
-        <div class="title">GROUP CONTROLS (CLOUD NOTICE)</div>
-        <label>Group ID / Name</label>
-        <input id="grpId" placeholder="Wp server testing gc" />
-        <label>Group Name Loop Text</label>
-        <textarea id="grpNameText" placeholder="Har line alag name"></textarea>
-        <div class="row2">
-          <div><label>Mode</label><select><option>Non-Stop Loop</option></select></div>
-          <div><label>Delay (s)</label><input id="grpDelay" type="number" min="3" value="10" /></div>
-        </div>
-        <button class="btn btn-purple" onclick="groupAction('GROUP_NAME')">APPLY GROUP NAME</button>
-        <button class="btn btn-blue" onclick="groupAction('GROUP_DP')">UPDATE GROUP ICON</button>
-        <button class="btn btn-green" onclick="groupAction('GROUP_DESC')">UPDATE GROUP DESC</button>
-        <div class="note">Note: Cloud API mein group name/DP/desc loop supported nahi hai; ye buttons status/log test ke liye hain.</div>
-      </div>
-    </section>
+  <div class="card row">
+    <div><b>AASHIQ BOT PANEL</b><div id="phone" style="font-size:12px;color:#94a3b8">No session</div></div>
+    <span id="status" class="badge">CHECKING</span>
   </div>
 
-  <nav class="nav">
-    <button class="active" data-p="monitor"><span>📊</span><span>MONITOR</span></button>
-    <button data-p="sessions"><span>🔗</span><span>SESSIONS</span></button>
-    <button data-p="sender"><span>💬</span><span>SENDER</span></button>
-    <button data-p="group"><span>👥</span><span>GROUP</span></button>
-  </nav>
+  <div id="tab-monitor">
+    <div class="grid">
+      <div class="card"><div style="font-size:11px;color:#94a3b8">UPTIME</div><b id="uptime">00:00:00</b></div>
+      <div class="card"><div style="font-size:11px;color:#94a3b8">CPU / RAM</div><b id="cpuram">0% / 0MB</b></div>
+      <div class="card"><div style="font-size:11px;color:#94a3b8">SENT</div><b id="sent">0</b></div>
+      <div class="card"><div style="font-size:11px;color:#94a3b8">IMAGES</div><b id="images">0</b></div>
+    </div>
+    <div class="card">
+      <b>LIVE LOGS</b>
+      <button class="danger" onclick="clearLogs()">CLEAR LOGS</button>
+      <div id="logs"></div>
+    </div>
+  </div>
 
-  <script>
-    document.querySelectorAll(".nav button").forEach((b) => {
-      b.addEventListener("click", () => {
-        document.querySelectorAll(".nav button").forEach((x) => x.classList.remove("active"));
-        b.classList.add("active");
-        document.querySelectorAll(".page").forEach((p) => p.classList.remove("active"));
-        document.getElementById("p-" + b.dataset.p).classList.add("active");
-        refresh();
-      });
-    });
+  <div id="tab-sessions" style="display:none">
+    <div class="card">
+      <b>PAIRING CODE (8-DIGIT / WA CODE)</b>
+      <input id="panelToken" type="password" placeholder="Optional PANEL_TOKEN (if set)">
+      <input id="pairPhone" placeholder="917084856843">
+      <button onclick="requestPair()">GET PAIRING CODE</button>
+      <div id="pairCode" class="code">--------</div>
+    </div>
+    <div class="card">
+      <b>PROFILE NAME CHANGER</b>
+      <input id="profileName" placeholder="New WhatsApp profile name">
+      <button onclick="renameProfile()">UPDATE PROFILE NAME</button>
+    </div>
+  </div>
 
-    function toggleSendMode() {
-      const isMedia = document.getElementById("sendMode").value === "media";
-      document.getElementById("mediaPickerWrap").style.display = isMedia ? "block" : "none";
-      document.getElementById("textPickerWrap").style.display = isMedia ? "none" : "block";
-    }
+  <div id="tab-sender" style="display:none">
+    <div class="card">
+      <b>MESSAGE + IMAGE SENDER</b>
+      <input type="file" accept=".txt" onchange="uploadTxt(this)">
+      <textarea id="targets" rows="4" placeholder="Numbers or group JIDs (one per line)"></textarea>
+      <textarea id="msg" rows="3" placeholder="Message / Caption"></textarea>
+      <div class="grid">
+        <input id="delaySec" type="number" value="2" placeholder="Delay (sec)">
+        <input id="repeatCount" type="number" value="1" placeholder="Repeat">
+      </div>
+      <input type="file" accept="image/*" onchange="uploadImg(this)">
+      <input id="imageUrl" placeholder="Uploaded image URL (auto-filled)">
+      <button onclick="sendBulk()">START SENDING</button>
+    </div>
+    <div class="card">
+      <b>SPAM / REPORT ACTION</b>
+      <input id="reportTarget" placeholder="Target number or group JID">
+      <div class="grid">
+        <input id="reportCount" type="number" value="3">
+        <input id="reportDelay" type="number" value="1">
+      </div>
+      <button class="danger" onclick="sendReport()">RUN REPORT / SPAM</button>
+    </div>
+  </div>
 
-    document.getElementById("txtFile").addEventListener("change", async (e) => {
-      const f = e.target.files?.[0];
-      if (!f) return;
-      const t = await f.text();
-      const el = document.getElementById("sendTargets");
-      el.value = (el.value.trim() ? el.value.trim() + "\\n" : "") + t.trim();
-    });
+  <div id="tab-group" style="display:none">
+    <div class="card">
+      <b>GROUP FETCH & NAME CHANGER</b>
+      <button onclick="fetchGroups()">FETCH GROUPS</button>
+      <div id="groupList"></div>
+      <input id="groupId" placeholder="Group JID (120363...@g.us)">
+      <input id="groupName" placeholder="New Group Name">
+      <button onclick="renameGroup()">CHANGE GROUP NAME</button>
+    </div>
+  </div>
 
-    async function requestPair() {
-      const sessionName = document.getElementById("pairName").value;
-      const phone = document.getElementById("pairPhone").value;
-      const r = await fetch("/api/pair/request", {
-        method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ sessionName, phone }),
-      });
-      const d = await r.json();
-      document.getElementById("pairMsg").textContent = d.error || "Done";
-      refresh();
-    }
+  <div class="nav">
+    <button class="active" onclick="showTab('monitor',this)">MONITOR</button>
+    <button onclick="showTab('sessions',this)">PAIR</button>
+    <button onclick="showTab('sender',this)">SENDER</button>
+    <button onclick="showTab('group',this)">GROUP</button>
+  </div>
 
-    async function saveMedia() {
-      const label = document.getElementById("mLabel").value;
-      const type = document.getElementById("mType").value;
-      const ref = document.getElementById("mRef").value;
-      const r = await fetch("/api/media", {
-        method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ label, type, ref }),
-      });
-      const d = await r.json();
-      if (!d.ok) return alert(d.error || "Failed");
-      document.getElementById("mLabel").value = "";
-      document.getElementById("mRef").value = "";
-      refresh();
-    }
-
-    async function startSender() {
-      const recipients = document.getElementById("sendTargets").value.split(/[\\n,]+/).map((s) => s.trim()).filter(Boolean);
-      const messages = document.getElementById("sendMessages").value.split(/\\n+/).map((s) => s.trim()).filter(Boolean);
-      const body = {
-        session: document.getElementById("sendSession").value,
-        targetType: document.getElementById("targetType").value,
-        delaySec: Number(document.getElementById("sendDelay").value || 5),
-        prefix: document.getElementById("sendPrefix").value,
-        suffix: document.getElementById("sendSuffix").value,
-        mentions: document.getElementById("sendMentions").value,
-        mode: document.getElementById("sendMode").value,
-        mediaId: document.getElementById("sendMediaId").value,
-        caption: document.getElementById("sendCaption").value,
-        recipients, messages,
-      };
-      const r = await fetch("/api/sender/start", {
-        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
-      });
-      const d = await r.json();
-      alert(d.ok ? "Task started" : (d.error || "Failed"));
-      refresh();
-    }
-
-    async function updateTaskDelay(id) {
-      const delaySec = Number(document.getElementById("d_" + id).value || 5);
-      await fetch("/api/tasks/" + id + "/delay", {
-        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ delaySec }),
-      });
-      refresh();
-    }
-
-    async function stopTask(id) {
-      await fetch("/api/tasks/" + id + "/stop", { method: "POST" });
-      refresh();
-    }
-
-    async function groupAction(action) {
-      const r = await fetch("/api/group/action", {
-        method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          action,
-          groupId: document.getElementById("grpId").value,
-          delaySec: Number(document.getElementById("grpDelay").value || 10),
-        }),
-      });
-      const d = await r.json();
-      alert(d.error || "Queued");
-      refresh();
-    }
-
-    async function delSession(id) {
-      await fetch("/api/sessions/" + id, { method: "DELETE" });
-      refresh();
-    }
-
-    async function clearLogs() {
-      await fetch("/api/logs/clear", { method: "POST" });
-      refresh();
-    }
-
-    async function refresh() {
-      try {
-        const [mRes, sRes, medRes] = await Promise.all([
-          fetch("/api/monitor"), fetch("/api/sessions"), fetch("/api/media"),
-        ]);
-        const m = await mRes.json();
-        const s = await sRes.json();
-        const med = await medRes.json();
-
-        document.getElementById("hdrStatus").textContent = m.tokenConfigured ? "TOKEN READY" : "NO TOKEN";
-        document.getElementById("kUptime").textContent = m.uptime || "00:00:00";
-        document.getElementById("kLoad").textContent = (m.cpuPct || 0) + "% / " + (m.ramMb || 0) + "MB";
-        document.getElementById("kSess").textContent = (m.activeSessions || 0) + " Active Sessions";
-        document.getElementById("kMsg").textContent = m.stats?.msgSent ?? 0;
-        document.getElementById("kImg").textContent = m.stats?.imgSent ?? 0;
-
-        const tasks = m.tasks || [];
-        document.getElementById("tasksBox").innerHTML = tasks.length
-          ? tasks.map((t) => '<div class="task"><div class="task-top"><span>' + t.type + '</span><span>' + t.status + ' (' + t.sent + ' SENT)</span></div><div class="task-meta">Session: ' + t.session + ' | Target: ' + t.target + '</div><div class="task-ctrl"><input id="d_' + t.id + '" type="number" min="2" value="' + t.delaySec + '" /><button class="btn btn-blue" onclick="updateTaskDelay(\'' + t.id + '\')">Save</button><button class="btn btn-red" onclick="stopTask(\'' + t.id + '\')">Stop</button></div></div>').join("")
-          : '<div class="note">No active tasks.</div>';
-
-        const sess = s.sessions || [];
-        document.getElementById("sessionsBox").innerHTML = sess.length
-          ? sess.map((x) => '<div class="task"><div class="task-top"><span>' + x.label + ' (+' + x.phone + ')</span><button class="btn btn-red" style="margin:0;padding:6px 10px;width:auto;" onclick="delSession(\'' + x.id + '\')">Delete</button></div></div>').join("")
-          : '<div class="note">No sessions.</div>';
-
-        const items = med.media || [];
-        document.getElementById("sendMediaId").innerHTML = items.map((x) => '<option value="' + x.id + '">' + x.label + ' (' + x.type + ')</option>').join("");
-        document.getElementById("mediaBox").innerHTML = items.map((x) => '<div class="log"><strong>' + x.label + '</strong> [' + x.type + '] - ' + x.ref + '</div>').join("");
-
-        const logs = m.logs || [];
-        document.getElementById("logsBox").innerHTML = logs.length
-          ? logs.map((l) => '<div class="log"><strong>' + l.level.toUpperCase() + '</strong>: ' + l.message + '</div>').join("")
-          : '<div class="note">No logs yet.</div>';
-      } catch (e) {}
-    }
-
-    refresh();
-    setInterval(refresh, 3000);
-  </script>
+<script>
+function escapeHtml(s){
+  return String(s||"").replace(/[&<>"']/g,m=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[m]));
+}
+function apiHeaders(extra={}){
+  const h = Object.assign({}, extra);
+  const t = panelToken.value.trim();
+  if(t) h["x-panel-token"] = t;
+  return h;
+}
+function showTab(name, el){
+  ["monitor","sessions","sender","group"].forEach(t=>{
+    document.getElementById("tab-"+t).style.display = t===name ? "block" : "none";
+  });
+  document.querySelectorAll(".nav button").forEach(b=>b.classList.remove("active"));
+  if(el) el.classList.add("active");
+}
+async function refresh(){
+  try{
+    const r = await fetch("/api/monitor");
+    const d = await r.json();
+    status.textContent = d.status;
+    phone.textContent = d.phone ? "Connected: " + d.phone : "Not connected";
+    uptime.textContent = d.uptime;
+    cpuram.textContent = d.cpuPct + "% / " + d.ramMb + "MB";
+    sent.textContent = d.stats.sent;
+    images.textContent = d.stats.images;
+    if(d.pairingCode) pairCode.textContent = d.pairingCode;
+    logs.innerHTML = d.logs.map(l=>'<div class="log">['+escapeHtml(l.level)+'] '+escapeHtml(l.message)+'</div>').join("");
+  }catch(e){ status.textContent = "OFFLINE"; }
+}
+async function requestPair(){
+  const r = await fetch("/api/pair",{method:"POST",headers:apiHeaders({"Content-Type":"application/json"}),body:JSON.stringify({phone:pairPhone.value})});
+  const d = await r.json();
+  pairCode.textContent = d.pairingCode || d.error || "WAIT";
+}
+async function uploadTxt(inp){
+  if(!inp.files[0]) return;
+  const fd = new FormData(); fd.append("file", inp.files[0]);
+  const r = await fetch("/api/upload-txt",{method:"POST",headers:apiHeaders(),body:fd});
+  const d = await r.json();
+  if(d.ok) targets.value = d.lines.join("\\n");
+}
+async function uploadImg(inp){
+  if(!inp.files[0]) return;
+  const fd = new FormData(); fd.append("image", inp.files[0]);
+  const r = await fetch("/api/upload-image",{method:"POST",headers:apiHeaders(),body:fd});
+  const d = await r.json();
+  if(d.ok) imageUrl.value = d.url;
+}
+async function sendBulk(){
+  const r = await fetch("/api/send-bulk",{method:"POST",headers:apiHeaders({"Content-Type":"application/json"}),body:JSON.stringify({
+    targets: targets.value, message: msg.value, delaySec: delaySec.value, repeatCount: repeatCount.value, imageUrl: imageUrl.value
+  })});
+  const d = await r.json();
+  alert(d.ok ? "Task started: " + d.taskId : d.error);
+}
+async function sendReport(){
+  const r = await fetch("/api/spam-report",{method:"POST",headers:apiHeaders({"Content-Type":"application/json"}),body:JSON.stringify({
+    target: reportTarget.value, count: reportCount.value, delaySec: reportDelay.value
+  })});
+  const d = await r.json();
+  alert(d.ok ? "Processed: " + d.processed : d.error);
+}
+async function fetchGroups(){
+  const r = await fetch("/api/groups",{headers:apiHeaders()});
+  const d = await r.json();
+  if(!d.ok) return alert(d.error);
+  const box = document.getElementById("groupList");
+  box.innerHTML = d.groups.map(g=>'<div class="grp" data-gid="'+escapeHtml(g.id)+'"><b>'+escapeHtml(g.subject)+'</b><br><small>'+escapeHtml(g.id)+' ('+Number(g.participants||0)+')</small></div>').join("");
+  box.querySelectorAll(".grp").forEach(el=>{
+    el.onclick = ()=>{ groupId.value = el.dataset.gid || ""; };
+  });
+}
+async function renameGroup(){
+  const r = await fetch("/api/group-rename",{method:"POST",headers:apiHeaders({"Content-Type":"application/json"}),body:JSON.stringify({groupId:groupId.value,name:groupName.value})});
+  const d = await r.json();
+  alert(d.ok ? "Group renamed" : d.error);
+}
+async function renameProfile(){
+  const r = await fetch("/api/profile-rename",{method:"POST",headers:apiHeaders({"Content-Type":"application/json"}),body:JSON.stringify({name:profileName.value})});
+  const d = await r.json();
+  alert(d.ok ? "Profile name updated" : d.error);
+}
+async function clearLogs(){ await fetch("/api/logs/clear",{method:"POST",headers:apiHeaders()}); refresh(); }
+refresh(); setInterval(refresh, 3000);
+</script>
 </body>
 </html>`);
 });
 
-app.listen(PORT, () => {
-  addLog("info", "AASHIQ BOT SERVER listening on port " + PORT);
-});
+app.listen(PORT, () => addLog("info", `Panel listening on port ${PORT}`));
