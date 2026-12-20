@@ -18,6 +18,11 @@ const PANEL_TOKEN = (process.env.PANEL_TOKEN || "").trim();
 const ADMIN_USER = (process.env.ADMIN_USER || "AASHIQ").trim();
 const ADMIN_PASS = (process.env.ADMIN_PASS || "SANJU0098@1").trim();
 const ADMIN_SECRET = (process.env.ADMIN_SECRET || "").trim();
+const SESSION_SIGN_KEY = (
+  process.env.SESSION_SIGN_KEY ||
+  ADMIN_SECRET ||
+  crypto.createHash("sha256").update(`${ADMIN_USER}:${ADMIN_PASS}:AASHIQ_HATELA`).digest("hex")
+).trim();
 
 const AUTH_DIR = path.join(__dirname, "auth_session");
 const UPLOAD_DIR = path.join(__dirname, "uploads");
@@ -32,6 +37,30 @@ app.use(express.json({ limit: "25mb" }));
 app.use(express.urlencoded({ extended: true }));
 app.use("/uploads", express.static(UPLOAD_DIR));
 app.use("/public", express.static(PUBLIC_DIR));
+
+// Fallback banner route so the gate/avatar always renders even before uploading the image file
+app.get("/admin-banner.svg", (req, res) => {
+  const localBanner = path.join(PUBLIC_DIR, "admin-banner.jpg");
+  const localAvatar = path.join(PUBLIC_DIR, "admin-avatar.jpg");
+  if (fs.existsSync(localBanner)) return res.sendFile(localBanner);
+  if (fs.existsSync(localAvatar)) return res.sendFile(localAvatar);
+
+  res.type("image/svg+xml").send(`<svg xmlns="http://www.w3.org/2000/svg" width="800" height="420" viewBox="0 0 800 420">
+    <defs>
+      <radialGradient id="g" cx="72%" cy="28%" r="65%">
+        <stop offset="0%" stop-color="#ff9900"/>
+        <stop offset="45%" stop-color="#b91c1c"/>
+        <stop offset="100%" stop-color="#0b080a"/>
+      </radialGradient>
+    </defs>
+    <rect width="800" height="420" fill="url(#g)"/>
+    <text x="36" y="76" fill="#fde68a" font-size="34" font-weight="900" font-family="sans-serif">BAJRANG FIGHTER</text>
+    <text x="36" y="195" fill="#fdba74" font-size="44" font-weight="900" font-family="sans-serif">AASHIQ ROMIYO</text>
+    <text x="36" y="340" fill="#fed7aa" font-size="34" font-weight="900" font-family="sans-serif">FIGHTER ON TABAHI</text>
+    <circle cx="635" cy="215" r="115" fill="#181010" stroke="#fb923c" stroke-width="6"/>
+    <text x="635" y="228" text-anchor="middle" fill="#fff" font-size="42" font-weight="900" font-family="sans-serif">AH</text>
+  </svg>`);
+});
 
 const upload = multer({ dest: UPLOAD_DIR });
 const activeTasks = new Map();
@@ -51,8 +80,70 @@ function saveApprovals(data) {
 
 const approvalStore = loadApprovals();
 
-function hashToken(raw) {
-  return crypto.createHash("sha256").update(String(raw)).digest("hex");
+function parseCookies(req) {
+  const header = req.get("cookie") || "";
+  const out = {};
+  for (const part of header.split(";")) {
+    const idx = part.indexOf("=");
+    if (idx === -1) continue;
+    const k = part.slice(0, idx).trim();
+    const v = part.slice(idx + 1).trim();
+    out[k] = decodeURIComponent(v);
+  }
+  return out;
+}
+
+function signSession(payloadObj) {
+  const data = Buffer.from(JSON.stringify(payloadObj)).toString("base64url");
+  const sig = crypto.createHmac("sha256", SESSION_SIGN_KEY).update(data).digest("base64url");
+  return `${data}.${sig}`;
+}
+
+function verifySession(token) {
+  if (!token || !token.includes(".")) return null;
+  const [data, sig] = token.split(".");
+  if (!data || !sig) return null;
+  const expected = crypto.createHmac("sha256", SESSION_SIGN_KEY).update(data).digest("base64url");
+  const a = Buffer.from(sig);
+  const b = Buffer.from(expected);
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;
+  try {
+    return JSON.parse(Buffer.from(data, "base64url").toString("utf8"));
+  } catch (_) {
+    return null;
+  }
+}
+
+function setPanelCookie(res, payloadObj) {
+  const val = signSession(payloadObj);
+  res.cookie("aashiq_sess", val, {
+    httpOnly: true,
+    sameSite: "lax",
+    path: "/",
+    maxAge: 7 * 24 * 60 * 60 * 1000
+  });
+}
+
+function clearPanelCookie(res) {
+  res.clearCookie("aashiq_sess", { httpOnly: true, sameSite: "lax", path: "/" });
+}
+
+function getSessionInfo(req) {
+  const cookies = parseCookies(req);
+  const sess = verifySession(cookies.aashiq_sess);
+  if (!sess) return { role: "NONE", phone: null, name: null };
+
+  if (sess.role === "ADMIN") {
+    return { role: "ADMIN", phone: null, name: ADMIN_USER };
+  }
+
+  if (sess.role === "USER" && sess.phone) {
+    const entry = approvalStore.users?.[sess.phone];
+    if (entry && entry.status === "APPROVED") {
+      return { role: "USER", phone: entry.phone, name: entry.name };
+    }
+  }
+  return { role: "NONE", phone: null, name: null };
 }
 
 function verifyAdminCredentials(user, pass) {
@@ -60,26 +151,15 @@ function verifyAdminCredentials(user, pass) {
 }
 
 function isAdminRequest(req) {
-  const secret = (
-    req.get("x-admin-secret") ||
-    req.body?.adminSecret ||
-    req.query?.adminSecret ||
-    ""
-  ).trim();
+  const sess = getSessionInfo(req);
+  if (sess.role === "ADMIN") return true;
+
+  const secret = (req.get("x-admin-secret") || req.body?.adminSecret || req.query?.adminSecret || "").trim();
   if (ADMIN_SECRET && secret === ADMIN_SECRET) return true;
 
   const user = (req.get("x-admin-user") || req.body?.adminUser || req.query?.adminUser || "").trim();
   const pass = (req.get("x-admin-pass") || req.body?.adminPass || req.query?.adminPass || "").trim();
   return verifyAdminCredentials(user, pass);
-}
-
-function getApprovedUser(req) {
-  const rawToken = (req.get("x-user-token") || req.query?.userToken || "").trim();
-  if (!rawToken) return null;
-  const h = hashToken(rawToken);
-  const entry = Object.values(approvalStore.users || {}).find((u) => u.tokenHash === h);
-  if (!entry || entry.status !== "APPROVED") return null;
-  return entry;
 }
 
 const state = {
@@ -148,13 +228,14 @@ function closeExistingSocket() {
   } catch (_) {}
 }
 
-// Approval gate: only Admin or Approved User Token can access protected APIs
+// Approval gate: only Admin or Approved User session can access protected APIs
 app.use("/api", (req, res, next) => {
   if (
     req.path === "/monitor" ||
     req.path === "/auth/request" ||
     req.path === "/auth/status" ||
-    req.path === "/auth/verify" ||
+    req.path === "/auth/enter" ||
+    req.path === "/auth/logout" ||
     req.path === "/admin/login" ||
     req.path.startsWith("/admin/")
   ) {
@@ -168,9 +249,9 @@ app.use("/api", (req, res, next) => {
 
   if (isAdminRequest(req)) return next();
 
-  const approvedUser = getApprovedUser(req);
-  if (approvedUser) {
-    req.approvedUser = approvedUser;
+  const sess = getSessionInfo(req);
+  if (sess.role === "USER") {
+    req.approvedUser = sess;
     return next();
   }
 
@@ -251,8 +332,9 @@ app.post("/api/admin/login", (req, res) => {
   if (!verifyAdminCredentials(user, pass)) {
     return res.status(401).json({ ok: false, error: "Invalid Admin ID or Password" });
   }
+  setPanelCookie(res, { role: "ADMIN" });
   addLog("info", `Admin logged in: ${user}`);
-  res.json({ ok: true, admin: ADMIN_USER });
+  res.json({ ok: true, role: "ADMIN", admin: ADMIN_USER });
 });
 
 app.post("/api/auth/request", (req, res) => {
@@ -264,14 +346,14 @@ app.post("/api/auth/request", (req, res) => {
 
   const existing = approvalStore.users[phone];
   if (existing && existing.status === "APPROVED") {
-    return res.json({ ok: true, status: "APPROVED", message: "Already approved. Use your issued user token." });
+    setPanelCookie(res, { role: "USER", phone });
+    return res.json({ ok: true, status: "APPROVED", message: "Approved! Panel unlocked." });
   }
 
   approvalStore.users[phone] = {
     phone,
     name: name || "User",
     status: "PENDING",
-    tokenHash: null,
     requestedAt: new Date().toISOString(),
     updatedAt: new Date().toISOString()
   };
@@ -281,18 +363,40 @@ app.post("/api/auth/request", (req, res) => {
 });
 
 app.get("/api/auth/status", (req, res) => {
-  const phone = String(req.query.phone || "").replace(/\D/g, "");
+  const sess = getSessionInfo(req);
+  if (sess.role === "ADMIN") {
+    return res.json({ ok: true, authenticated: true, role: "ADMIN", name: ADMIN_USER });
+  }
+
+  const phone = String(req.query.phone || sess.phone || "").replace(/\D/g, "");
   const entry = approvalStore.users[phone];
-  if (!entry) return res.json({ ok: true, status: "NONE" });
-  res.json({ ok: true, status: entry.status, phone: entry.phone, name: entry.name });
+  if (!entry) {
+    return res.json({ ok: true, authenticated: false, status: "NONE" });
+  }
+
+  if (entry.status === "APPROVED" && sess.role === "USER" && sess.phone === phone) {
+    return res.json({ ok: true, authenticated: true, role: "USER", status: "APPROVED", phone: entry.phone, name: entry.name });
+  }
+
+  res.json({ ok: true, authenticated: false, status: entry.status, phone: entry.phone, name: entry.name });
 });
 
-app.post("/api/auth/verify", (req, res) => {
-  const approvedUser = getApprovedUser(req);
-  if (!approvedUser) {
-    return res.status(403).json({ ok: false, error: "Invalid or unapproved user token" });
+app.post("/api/auth/enter", (req, res) => {
+  const phone = String(req.body.phone || "").replace(/\D/g, "");
+  if (!phone || phone.length < 8) {
+    return res.status(400).json({ ok: false, error: "Valid phone/ID required" });
   }
-  res.json({ ok: true, phone: approvedUser.phone, name: approvedUser.name });
+  const entry = approvalStore.users[phone];
+  if (!entry || entry.status !== "APPROVED") {
+    return res.status(403).json({ ok: false, status: entry?.status || "NONE", error: "Abhi Admin se approval nahi mila hai." });
+  }
+  setPanelCookie(res, { role: "USER", phone });
+  res.json({ ok: true, role: "USER", phone: entry.phone, name: entry.name });
+});
+
+app.post("/api/auth/logout", (req, res) => {
+  clearPanelCookie(res);
+  res.json({ ok: true });
 });
 
 app.get("/api/admin/users", (req, res) => {
@@ -313,14 +417,12 @@ app.post("/api/admin/approve", (req, res) => {
   const entry = approvalStore.users[phone];
   if (!entry) return res.status(404).json({ ok: false, error: "User request not found" });
 
-  const rawUserToken = "usr_" + crypto.randomBytes(16).toString("hex");
   entry.status = "APPROVED";
-  entry.tokenHash = hashToken(rawUserToken);
   entry.updatedAt = new Date().toISOString();
   saveApprovals(approvalStore);
   addLog("info", `Admin APPROVED user ${phone}`);
 
-  res.json({ ok: true, phone, status: "APPROVED", userToken: rawUserToken });
+  res.json({ ok: true, phone, status: "APPROVED" });
 });
 
 app.post("/api/admin/revoke", (req, res) => {
@@ -330,7 +432,6 @@ app.post("/api/admin/revoke", (req, res) => {
   if (!entry) return res.status(404).json({ ok: false, error: "User not found" });
 
   entry.status = "REVOKED";
-  entry.tokenHash = null;
   entry.updatedAt = new Date().toISOString();
   saveApprovals(approvalStore);
   addLog("warn", `Admin REVOKED user ${phone}`);
@@ -673,7 +774,7 @@ label{display:block;font-size:12px;color:#fed7aa;margin-top:8px}
         <img
           src="/public/admin-banner.jpg"
           alt="AASHIQ HATELA"
-          onerror="this.src='/public/admin-avatar.jpg';this.onerror=function(){this.style.display='none';}"
+          onerror="this.onerror=null;this.src='/admin-banner.svg';"
         >
         <div class="hero-overlay">
           <div style="font-size:11px;letter-spacing:1.5px;color:#fdba74;font-weight:700">LOCKED GATE • APPROVAL REQUIRED</div>
@@ -682,19 +783,17 @@ label{display:block;font-size:12px;color:#fed7aa;margin-top:8px}
       </div>
 
       <div class="card">
-        <b>USER ACCESS (REQUEST / TOKEN LOGIN)</b>
+        <b>USER ACCESS (SIRF APPROVE SE CHALEGA)</b>
         <input id="gateName" placeholder="Aapka naam">
         <input id="gatePhone" placeholder="Phone / ID (e.g. 919876543210)">
         <button class="ghost" onclick="gateRequestAccess()">REQUEST APPROVAL</button>
-        <button class="ghost" onclick="gateCheckStatus()">CHECK STATUS</button>
-        <input id="gateToken" type="password" placeholder="Approved User Token (Admin se milega)">
-        <button class="success" onclick="gateVerifyToken()">UNLOCK WITH USER TOKEN</button>
+        <button class="success" onclick="gateCheckAndEnter()">CHECK APPROVAL & ENTER</button>
         <div id="gateMsg" style="font-size:12px;color:#fed7aa;margin-top:8px"></div>
       </div>
 
       <div class="card">
         <b>ADMIN LOGIN</b>
-        <input id="gateAdminUser" placeholder="Admin ID (AASHIQ)">
+        <input id="gateAdminUser" placeholder="Admin ID">
         <input id="gateAdminPass" type="password" placeholder="Admin Password">
         <button onclick="gateAdminLogin()">ADMIN LOGIN & ENTER PANEL</button>
       </div>
@@ -725,7 +824,6 @@ label{display:block;font-size:12px;color:#fed7aa;margin-top:8px}
     <div id="tab-sessions" style="display:none">
       <div class="card">
         <b>PAIRING CODE (8-DIGIT / WA CODE)</b>
-        <input id="panelToken" type="password" placeholder="Optional PANEL_TOKEN (if set)">
         <input id="pairPhone" placeholder="917084856843">
         <button onclick="requestPair()">GET PAIRING CODE</button>
         <div id="pairCode" class="code">--------</div>
@@ -822,7 +920,7 @@ label{display:block;font-size:12px;color:#fed7aa;margin-top:8px}
           class="avatar"
           src="/public/admin-banner.jpg"
           alt="AASHIQ HATELA"
-          onerror="this.src='/public/admin-avatar.jpg';this.onerror=function(){this.style.display='none';}"
+          onerror="this.onerror=null;this.src='/admin-banner.svg';"
         >
         <div>
           <b>🚩💥AASHIQ HATELA💥🚩</b>
@@ -843,70 +941,60 @@ label{display:block;font-size:12px;color:#fed7aa;margin-top:8px}
       <button onclick="showTab('sessions',this)">PAIR</button>
       <button onclick="showTab('sender',this)">SENDER</button>
       <button onclick="showTab('group',this)">GROUP</button>
-      <button onclick="showTab('admin',this)">ADMIN</button>
+      <button id="navAdmin" onclick="showTab('admin',this)">ADMIN</button>
     </div>
   </div>
 
 <script>
 let lastTaskId = "";
-let authState = {
-  userToken: sessionStorage.getItem("userToken") || "",
-  adminUser: sessionStorage.getItem("adminUser") || "",
-  adminPass: sessionStorage.getItem("adminPass") || "",
-  isAdmin: false
-};
+let currentRole = "NONE";
 
 function escapeHtml(s){
   return String(s||"").replace(/[&<>"']/g,m=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[m]));
 }
-function apiHeaders(extra={}){
-  const h = Object.assign({}, extra);
-  const t = typeof panelToken !== "undefined" ? panelToken.value.trim() : "";
-  if(t) h["x-panel-token"] = t;
-  if(authState.userToken) h["x-user-token"] = authState.userToken;
-  if(authState.adminUser && authState.adminPass){
-    h["x-admin-user"] = authState.adminUser;
-    h["x-admin-pass"] = authState.adminPass;
-  }
-  return h;
-}
-function unlockPanel(isAdmin){
-  authState.isAdmin = Boolean(isAdmin);
+function unlockPanel(role){
+  currentRole = role;
   document.getElementById("gate").style.display = "none";
   document.getElementById("appShell").style.display = "block";
-  if(isAdmin) loadAdminUsers();
+  document.getElementById("navAdmin").style.display = role === "ADMIN" ? "block" : "none";
+  if(role === "ADMIN") loadAdminUsers();
 }
-function lockPanel(){
-  sessionStorage.removeItem("userToken");
-  sessionStorage.removeItem("adminUser");
-  sessionStorage.removeItem("adminPass");
-  authState = { userToken:"", adminUser:"", adminPass:"", isAdmin:false };
+async function lockPanel(){
+  await fetch("/api/auth/logout",{method:"POST"});
+  currentRole = "NONE";
   document.getElementById("appShell").style.display = "none";
   document.getElementById("gate").style.display = "block";
 }
 async function gateRequestAccess(){
+  const phone = gatePhone.value.trim();
   const r = await fetch("/api/auth/request",{
     method:"POST",
     headers:{"Content-Type":"application/json"},
-    body:JSON.stringify({name:gateName.value,phone:gatePhone.value})
+    body:JSON.stringify({name:gateName.value,phone})
   });
   const d = await r.json();
+  if(phone) localStorage.setItem("reqPhone", phone);
   gateMsg.textContent = d.message || d.error || "";
+  if(d.status === "APPROVED") unlockPanel("USER");
 }
-async function gateCheckStatus(){
-  const r = await fetch("/api/auth/status?phone="+encodeURIComponent(gatePhone.value));
-  const d = await r.json();
-  gateMsg.textContent = "Status: " + (d.status || "NONE");
-}
-async function gateVerifyToken(){
-  const tok = gateToken.value.trim();
-  if(!tok) return alert("User token daalein");
-  const r = await fetch("/api/auth/verify",{method:"POST",headers:{"x-user-token":tok}});
-  const d = await r.json();
-  if(!d.ok) return alert(d.error || "Invalid token");
-  authState.userToken = tok;
-  sessionStorage.setItem("userToken", tok);
-  unlockPanel(false);
+async function gateCheckAndEnter(){
+  const phone = (gatePhone.value || localStorage.getItem("reqPhone") || "").trim();
+  if(!phone) return alert("Phone / ID daalein");
+  localStorage.setItem("reqPhone", phone);
+  const st = await fetch("/api/auth/status?phone="+encodeURIComponent(phone));
+  const sd = await st.json();
+  if(sd.status !== "APPROVED"){
+    gateMsg.textContent = "Status: " + (sd.status || "NONE") + " — Admin ke approve ka wait karein.";
+    return;
+  }
+  const ent = await fetch("/api/auth/enter",{
+    method:"POST",
+    headers:{"Content-Type":"application/json"},
+    body:JSON.stringify({phone})
+  });
+  const ed = await ent.json();
+  if(!ed.ok) return alert(ed.error || "Access denied");
+  unlockPanel("USER");
 }
 async function gateAdminLogin(){
   const u = gateAdminUser.value.trim();
@@ -918,19 +1006,16 @@ async function gateAdminLogin(){
   });
   const d = await r.json();
   if(!d.ok) return alert(d.error || "Invalid admin login");
-  authState.adminUser = u;
-  authState.adminPass = p;
-  sessionStorage.setItem("adminUser", u);
-  sessionStorage.setItem("adminPass", p);
-  unlockPanel(true);
+  unlockPanel("ADMIN");
 }
 function showTab(name, el){
+  if(name === "admin" && currentRole !== "ADMIN") return alert("Admin only");
   ["monitor","sessions","sender","group","admin"].forEach(t=>{
     document.getElementById("tab-"+t).style.display = t===name ? "block" : "none";
   });
   document.querySelectorAll(".nav button").forEach(b=>b.classList.remove("active"));
   if(el) el.classList.add("active");
-  if(name==="admin" && authState.isAdmin) loadAdminUsers();
+  if(name==="admin" && currentRole==="ADMIN") loadAdminUsers();
 }
 async function refresh(){
   try{
@@ -948,30 +1033,30 @@ async function refresh(){
   }catch(e){ status.textContent = "OFFLINE"; }
 }
 async function loadAdminUsers(){
-  const r = await fetch("/api/admin/users",{headers:apiHeaders()});
+  const r = await fetch("/api/admin/users");
   const d = await r.json();
   if(!d.ok) return alert(d.error);
   adminUsers.innerHTML = d.users.map(u=>
     '<div class="grp"><b>'+escapeHtml(u.name)+'</b> ('+escapeHtml(u.phone)+') - <b>'+escapeHtml(u.status)+'</b>'+
-    '<button onclick="approveUser(\\''+escapeHtml(u.phone)+'\\')">APPROVE & GET TOKEN</button>'+
+    '<button onclick="approveUser(\\''+escapeHtml(u.phone)+'\\')">APPROVE</button>'+
     '<button class="danger" onclick="revokeUser(\\''+escapeHtml(u.phone)+'\\')">REVOKE</button></div>'
   ).join("");
 }
 async function approveUser(phone){
   const r = await fetch("/api/admin/approve",{
     method:"POST",
-    headers:apiHeaders({"Content-Type":"application/json"}),
+    headers:{"Content-Type":"application/json"},
     body:JSON.stringify({phone})
   });
   const d = await r.json();
   if(!d.ok) return alert(d.error);
-  prompt("Approved! User ko yeh token dein:", d.userToken);
+  alert("Approved: " + phone);
   loadAdminUsers();
 }
 async function revokeUser(phone){
   const r = await fetch("/api/admin/revoke",{
     method:"POST",
-    headers:apiHeaders({"Content-Type":"application/json"}),
+    headers:{"Content-Type":"application/json"},
     body:JSON.stringify({phone})
   });
   const d = await r.json();
@@ -979,35 +1064,35 @@ async function revokeUser(phone){
   loadAdminUsers();
 }
 async function requestPair(){
-  const r = await fetch("/api/pair",{method:"POST",headers:apiHeaders({"Content-Type":"application/json"}),body:JSON.stringify({phone:pairPhone.value})});
+  const r = await fetch("/api/pair",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({phone:pairPhone.value})});
   const d = await r.json();
   pairCode.textContent = d.pairingCode || d.error || "WAIT";
 }
 async function uploadTxt(inp){
   if(!inp.files[0]) return;
   const fd = new FormData(); fd.append("file", inp.files[0]);
-  const r = await fetch("/api/upload-txt",{method:"POST",headers:apiHeaders(),body:fd});
+  const r = await fetch("/api/upload-txt",{method:"POST",body:fd});
   const d = await r.json();
   if(d.ok) targets.value = d.lines.join("\\n");
 }
 async function uploadMsgTxt(inp){
   if(!inp.files[0]) return;
   const fd = new FormData(); fd.append("file", inp.files[0]);
-  const r = await fetch("/api/upload-messages-txt",{method:"POST",headers:apiHeaders(),body:fd});
+  const r = await fetch("/api/upload-messages-txt",{method:"POST",body:fd});
   const d = await r.json();
   if(d.ok) msgLines.value = d.lines.join("\\n");
 }
 async function uploadImg(inp){
   if(!inp.files[0]) return;
   const fd = new FormData(); fd.append("image", inp.files[0]);
-  const r = await fetch("/api/upload-image",{method:"POST",headers:apiHeaders(),body:fd});
+  const r = await fetch("/api/upload-image",{method:"POST",body:fd});
   const d = await r.json();
   if(d.ok) imageUrl.value = d.url;
 }
 async function startNonStop(){
   const r = await fetch("/api/send-nonstop",{
     method:"POST",
-    headers:apiHeaders({"Content-Type":"application/json"}),
+    headers:{"Content-Type":"application/json"},
     body:JSON.stringify({
       targetType: targetType.value,
       target: nsTarget.value,
@@ -1025,26 +1110,26 @@ async function startNonStop(){
 }
 async function stopNonStop(){
   if(!lastTaskId) return alert("No running taskId");
-  const r = await fetch("/api/stop-task",{method:"POST",headers:apiHeaders({"Content-Type":"application/json"}),body:JSON.stringify({taskId:lastTaskId})});
+  const r = await fetch("/api/stop-task",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({taskId:lastTaskId})});
   const d = await r.json();
   alert(d.ok ? "Stopped: " + d.taskId : d.error);
 }
 async function sendBulk(){
-  const r = await fetch("/api/send-bulk",{method:"POST",headers:apiHeaders({"Content-Type":"application/json"}),body:JSON.stringify({
+  const r = await fetch("/api/send-bulk",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({
     targets: targets.value, message: msg.value, delaySec: delaySec.value, repeatCount: repeatCount.value, imageUrl: imageUrl.value
   })});
   const d = await r.json();
   alert(d.ok ? "Task started: " + d.taskId : d.error);
 }
 async function sendReport(){
-  const r = await fetch("/api/spam-report",{method:"POST",headers:apiHeaders({"Content-Type":"application/json"}),body:JSON.stringify({
+  const r = await fetch("/api/spam-report",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({
     target: reportTarget.value, count: reportCount.value, delaySec: reportDelay.value
   })});
   const d = await r.json();
   alert(d.ok ? "Processed: " + d.processed : d.error);
 }
 async function fetchGroups(){
-  const r = await fetch("/api/groups",{headers:apiHeaders()});
+  const r = await fetch("/api/groups");
   const d = await r.json();
   if(!d.ok) return alert(d.error);
   const box = document.getElementById("groupList");
@@ -1054,27 +1139,24 @@ async function fetchGroups(){
   });
 }
 async function renameGroup(){
-  const r = await fetch("/api/group-rename",{method:"POST",headers:apiHeaders({"Content-Type":"application/json"}),body:JSON.stringify({groupId:groupId.value,name:groupName.value})});
+  const r = await fetch("/api/group-rename",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({groupId:groupId.value,name:groupName.value})});
   const d = await r.json();
   alert(d.ok ? "Group renamed" : d.error);
 }
 async function renameProfile(){
-  const r = await fetch("/api/profile-rename",{method:"POST",headers:apiHeaders({"Content-Type":"application/json"}),body:JSON.stringify({name:profileName.value})});
+  const r = await fetch("/api/profile-rename",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({name:profileName.value})});
   const d = await r.json();
   alert(d.ok ? "Profile name updated" : d.error);
 }
-async function clearLogs(){ await fetch("/api/logs/clear",{method:"POST",headers:apiHeaders()}); refresh(); }
+async function clearLogs(){ await fetch("/api/logs/clear",{method:"POST"}); refresh(); }
 
 (async function init(){
-  if(authState.adminUser && authState.adminPass){
-    const r = await fetch("/api/admin/login",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({username:authState.adminUser,password:authState.adminPass})});
-    const d = await r.json();
-    if(d.ok) unlockPanel(true);
-  } else if(authState.userToken){
-    const r = await fetch("/api/auth/verify",{method:"POST",headers:{"x-user-token":authState.userToken}});
-    const d = await r.json();
-    if(d.ok) unlockPanel(false);
-  }
+  const savedPhone = localStorage.getItem("reqPhone") || "";
+  if(savedPhone) gatePhone.value = savedPhone;
+  const r = await fetch("/api/auth/status");
+  const d = await r.json();
+  if(d.authenticated && d.role === "ADMIN") unlockPanel("ADMIN");
+  else if(d.authenticated && d.role === "USER") unlockPanel("USER");
   refresh();
   setInterval(refresh, 3000);
 })();
