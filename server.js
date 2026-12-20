@@ -24,6 +24,7 @@ app.use(express.urlencoded({ extended: true }));
 app.use("/uploads", express.static(UPLOAD_DIR));
 
 const upload = multer({ dest: UPLOAD_DIR });
+const activeTasks = new Map();
 
 const state = {
   startedAt: Date.now(),
@@ -58,6 +59,21 @@ function normalizeJid(input) {
 function normalizeGroupJid(input) {
   const clean = String(input || "").trim();
   return clean.endsWith("@g.us") ? clean : "";
+}
+
+function buildFormattedMessage(line, prefix, suffix) {
+  const parts = [];
+  if (prefix) parts.push(prefix);
+  if (line) parts.push(line);
+  if (suffix) parts.push(suffix);
+  return parts.join(" ");
+}
+
+function parseMentions(input) {
+  return String(input || "")
+    .split(/[\n,]+/)
+    .map(normalizeJid)
+    .filter(Boolean);
 }
 
 function sleep(ms) {
@@ -191,10 +207,15 @@ app.post("/api/upload-txt", upload.single("file"), (req, res) => {
   if (!req.file) return res.status(400).json({ ok: false, error: "No file uploaded" });
   const raw = fs.readFileSync(req.file.path, "utf8");
   fs.unlinkSync(req.file.path);
-  const lines = raw
-    .split(/\r?\n/)
-    .map((l) => l.trim())
-    .filter(Boolean);
+  const lines = raw.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  res.json({ ok: true, count: lines.length, lines });
+});
+
+app.post("/api/upload-messages-txt", upload.single("file"), (req, res) => {
+  if (!req.file) return res.status(400).json({ ok: false, error: "No file uploaded" });
+  const raw = fs.readFileSync(req.file.path, "utf8");
+  fs.unlinkSync(req.file.path);
+  const lines = raw.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
   res.json({ ok: true, count: lines.length, lines });
 });
 
@@ -205,6 +226,94 @@ app.post("/api/upload-image", upload.single("image"), (req, res) => {
   const dest = path.join(UPLOAD_DIR, finalName);
   fs.renameSync(req.file.path, dest);
   res.json({ ok: true, fileName: finalName, path: dest, url: `/uploads/${finalName}` });
+});
+
+app.post("/api/stop-task", (req, res) => {
+  const taskId = String(req.body.taskId || "").trim();
+  const ctrl = activeTasks.get(taskId);
+  if (!ctrl) return res.status(404).json({ ok: false, error: "Task not found or already stopped" });
+  ctrl.stop = true;
+  res.json({ ok: true, taskId });
+});
+
+app.post("/api/send-nonstop", async (req, res) => {
+  if (!state.sock || state.status !== "CONNECTED") {
+    return res.status(400).json({ ok: false, error: "WhatsApp not connected" });
+  }
+
+  const targetType = String(req.body.targetType || "single");
+  const rawTarget = String(req.body.target || "").trim();
+  const targetJid = targetType === "group" ? normalizeGroupJid(rawTarget) : normalizeJid(rawTarget);
+  if (!targetJid) {
+    return res.status(400).json({ ok: false, error: "Invalid target number or @g.us group JID" });
+  }
+
+  const prefix = String(req.body.prefix || "").trim();
+  const suffix = String(req.body.suffix || "").trim();
+  const mentions = parseMentions(req.body.mentions);
+  const delaySec = Math.max(1, Number(req.body.delaySec || 5));
+  const repeatCount = Math.max(1, Math.min(500, Number(req.body.repeatCount || 1)));
+  const imageUrl = String(req.body.imageUrl || "").trim();
+  const imageFile = imageUrl ? path.join(UPLOAD_DIR, path.basename(imageUrl)) : "";
+
+  const lines = (Array.isArray(req.body.messages)
+    ? req.body.messages
+    : String(req.body.messages || "").split(/\r?\n/)
+  ).map((l) => l.trim()).filter(Boolean);
+
+  if (!lines.length && !imageFile) {
+    return res.status(400).json({ ok: false, error: "Messages (.txt / lines) or image required" });
+  }
+  const queueLines = lines.length ? lines : [""];
+
+  const taskId = `nonstop-${Date.now()}`;
+  const ctrl = { stop: false };
+  activeTasks.set(taskId, ctrl);
+
+  const task = {
+    id: taskId,
+    target: targetJid,
+    lines: queueLines.length,
+    repeatCount,
+    delaySec,
+    sent: 0,
+    failed: 0,
+    running: true
+  };
+  state.tasks.unshift(task);
+  res.json({ ok: true, taskId });
+
+  (async () => {
+    for (let r = 0; r < repeatCount && !ctrl.stop; r++) {
+      for (const line of queueLines) {
+        if (ctrl.stop) break;
+        const text = buildFormattedMessage(line, prefix, suffix);
+        try {
+          if (imageFile && fs.existsSync(imageFile)) {
+            await state.sock.sendMessage(targetJid, {
+              image: fs.readFileSync(imageFile),
+              caption: text || undefined,
+              mentions
+            });
+            state.stats.images += 1;
+          } else {
+            await state.sock.sendMessage(targetJid, { text, mentions });
+          }
+          state.stats.sent += 1;
+          task.sent += 1;
+          addLog("info", `Non-stop sent to ${targetJid} (${r + 1}/${repeatCount})`);
+        } catch (err) {
+          state.stats.failed += 1;
+          task.failed += 1;
+          addLog("error", `Non-stop failed ${targetJid}: ${err.message}`);
+        }
+        if (!ctrl.stop) await sleep(delaySec * 1000);
+      }
+    }
+    task.running = false;
+    activeTasks.delete(taskId);
+    addLog("info", `Task ${taskId} stopped/finished`);
+  })();
 });
 
 app.post("/api/send-bulk", async (req, res) => {
@@ -283,7 +392,6 @@ app.post("/api/spam-report", async (req, res) => {
   let okCount = 0;
   for (let i = 0; i < count; i++) {
     try {
-      // Note: Baileys does not expose a guaranteed official spam-report API across versions
       addLog("warn", `Report/spam log marker ${i + 1}/${count} for ${jid}`);
       state.stats.reports += 1;
       okCount += 1;
@@ -365,15 +473,17 @@ body{margin:0;background:#090d16;color:#e6edf7;font-family:system-ui,sans-serif;
 .row{display:flex;justify-content:space-between;align-items:center;gap:8px}
 .grid{display:grid;grid-template-columns:1fr 1fr;gap:10px}
 .badge{padding:5px 10px;border-radius:999px;background:#16382c;color:#4ade80;font-size:12px;font-weight:700}
-input,textarea,button{width:100%;box-sizing:border-box;margin-top:8px;padding:10px;border-radius:10px;border:1px solid #2b3c5e;background:#0c1220;color:#fff}
+input,textarea,select,button{width:100%;box-sizing:border-box;margin-top:8px;padding:10px;border-radius:10px;border:1px solid #2b3c5e;background:#0c1220;color:#fff}
 button{background:#2563eb;border:none;font-weight:700;cursor:pointer}
+button.success{background:#10b981}
 button.danger{background:#dc2626}
 .code{font-size:24px;letter-spacing:4px;font-weight:800;color:#38bdf8;text-align:center;padding:8px}
 .nav{position:fixed;left:0;right:0;bottom:0;background:#0d1322;border-top:1px solid #22304d;display:grid;grid-template-columns:repeat(4,1fr)}
 .nav button{margin:0;border-radius:0;background:none;padding:12px 4px;font-size:12px;color:#94a3b8}
 .nav button.active{color:#38bdf8;background:#131d33}
 .log{font-size:12px;border-bottom:1px solid #1d2942;padding:6px 0;word-break:break-word}
-.grp{padding:8px;border:1px solid #22304d;border-radius:10px;margin-top:8px;font-size:13px}
+.grp{padding:8px;border:1px solid #22304d;border-radius:10px;margin-top:8px;font-size:13px;cursor:pointer}
+label{display:block;font-size:12px;color:#94a3b8;margin-top:8px}
 </style>
 </head>
 <body>
@@ -413,18 +523,61 @@ button.danger{background:#dc2626}
 
   <div id="tab-sender" style="display:none">
     <div class="card">
-      <b>MESSAGE + IMAGE SENDER</b>
+      <b>NON-STOP TXT & MESSAGE SENDER</b>
+      <label>Active WhatsApp Session</label>
+      <select id="sessionSelect"><option value="current">Current Session</option></select>
+      <div class="grid">
+        <div>
+          <label>Target Type</label>
+          <select id="targetType">
+            <option value="single">Single Number</option>
+            <option value="group">Group JID (@g.us)</option>
+          </select>
+        </div>
+        <div>
+          <label>Speed / Delay (Seconds)</label>
+          <input id="nsDelay" type="number" value="5" min="1">
+        </div>
+      </div>
+      <label>Target Phone Number / Group JID</label>
+      <input id="nsTarget" placeholder="919876543210 ya 120363...@g.us">
+      <div class="grid">
+        <div>
+          <label>Prefix (Message se pehle)</label>
+          <input id="prefixName" placeholder="Optional prefix">
+        </div>
+        <div>
+          <label>Suffix (Message ke baad)</label>
+          <input id="suffixName" placeholder="Optional suffix">
+        </div>
+      </div>
+      <label>Mention Numbers (Comma lagakar, optional)</label>
+      <input id="mentionNums" placeholder="919811111111, 919822222222">
+      <label>Upload .TXT File (Har line ek message banegi)</label>
+      <input type="file" accept=".txt" onchange="uploadMsgTxt(this)">
+      <label>Ya Direct Messages Likhein (Har line alag message)</label>
+      <textarea id="msgLines" rows="4" placeholder="Line 1&#10;Line 2&#10;Line 3"></textarea>
+      <label>Image (optional)</label>
+      <input type="file" accept="image/*" onchange="uploadImg(this)">
+      <input id="imageUrl" placeholder="Uploaded image URL (auto-filled)">
+      <label>Repeat Cycles</label>
+      <input id="nsRepeat" type="number" value="1" min="1">
+      <button class="success" onclick="startNonStop()">START NON-STOP SENDER</button>
+      <button class="danger" onclick="stopNonStop()">STOP TASK</button>
+    </div>
+
+    <div class="card">
+      <b>BULK TARGET SENDER (.TXT NUMBERS)</b>
       <input type="file" accept=".txt" onchange="uploadTxt(this)">
-      <textarea id="targets" rows="4" placeholder="Numbers or group JIDs (one per line)"></textarea>
-      <textarea id="msg" rows="3" placeholder="Message / Caption"></textarea>
+      <textarea id="targets" rows="3" placeholder="Numbers or group JIDs (one per line)"></textarea>
+      <textarea id="msg" rows="2" placeholder="Message / Caption"></textarea>
       <div class="grid">
         <input id="delaySec" type="number" value="2" placeholder="Delay (sec)">
         <input id="repeatCount" type="number" value="1" placeholder="Repeat">
       </div>
-      <input type="file" accept="image/*" onchange="uploadImg(this)">
-      <input id="imageUrl" placeholder="Uploaded image URL (auto-filled)">
-      <button onclick="sendBulk()">START SENDING</button>
+      <button onclick="sendBulk()">START BULK SENDING</button>
     </div>
+
     <div class="card">
       <b>SPAM / REPORT ACTION</b>
       <input id="reportTarget" placeholder="Target number or group JID">
@@ -455,6 +608,7 @@ button.danger{background:#dc2626}
   </div>
 
 <script>
+let lastTaskId = "";
 function escapeHtml(s){
   return String(s||"").replace(/[&<>"']/g,m=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[m]));
 }
@@ -477,6 +631,7 @@ async function refresh(){
     const d = await r.json();
     status.textContent = d.status;
     phone.textContent = d.phone ? "Connected: " + d.phone : "Not connected";
+    sessionSelect.options[0].textContent = d.phone ? ("ACTIVE (" + d.phone + ")") : "No Active Session";
     uptime.textContent = d.uptime;
     cpuram.textContent = d.cpuPct + "% / " + d.ramMb + "MB";
     sent.textContent = d.stats.sent;
@@ -497,12 +652,44 @@ async function uploadTxt(inp){
   const d = await r.json();
   if(d.ok) targets.value = d.lines.join("\\n");
 }
+async function uploadMsgTxt(inp){
+  if(!inp.files[0]) return;
+  const fd = new FormData(); fd.append("file", inp.files[0]);
+  const r = await fetch("/api/upload-messages-txt",{method:"POST",headers:apiHeaders(),body:fd});
+  const d = await r.json();
+  if(d.ok) msgLines.value = d.lines.join("\\n");
+}
 async function uploadImg(inp){
   if(!inp.files[0]) return;
   const fd = new FormData(); fd.append("image", inp.files[0]);
   const r = await fetch("/api/upload-image",{method:"POST",headers:apiHeaders(),body:fd});
   const d = await r.json();
   if(d.ok) imageUrl.value = d.url;
+}
+async function startNonStop(){
+  const r = await fetch("/api/send-nonstop",{
+    method:"POST",
+    headers:apiHeaders({"Content-Type":"application/json"}),
+    body:JSON.stringify({
+      targetType: targetType.value,
+      target: nsTarget.value,
+      delaySec: nsDelay.value,
+      prefix: prefixName.value,
+      suffix: suffixName.value,
+      mentions: mentionNums.value,
+      messages: msgLines.value,
+      repeatCount: nsRepeat.value,
+      imageUrl: imageUrl.value
+    })
+  });
+  const d = await r.json();
+  if(d.ok){ lastTaskId = d.taskId; alert("Started: " + d.taskId); } else alert(d.error);
+}
+async function stopNonStop(){
+  if(!lastTaskId) return alert("No running taskId");
+  const r = await fetch("/api/stop-task",{method:"POST",headers:apiHeaders({"Content-Type":"application/json"}),body:JSON.stringify({taskId:lastTaskId})});
+  const d = await r.json();
+  alert(d.ok ? "Stopped: " + d.taskId : d.error);
 }
 async function sendBulk(){
   const r = await fetch("/api/send-bulk",{method:"POST",headers:apiHeaders({"Content-Type":"application/json"}),body:JSON.stringify({
