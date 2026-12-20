@@ -1400,8 +1400,28 @@ async function advRunDp(endpoint) {
 
   const r = await fetch(endpoint, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
-    document.getElementById("btnAdvDpSingle")?.addEventListener("click", () => advRunDp("/api/adv/group-dp-single"));
+    async function advRunDp(endpoint) {
+  try {
+    const uploaded = await advUploadFile(document.getElementById("advDpFile"));
+    const imageUrl = uploaded || (document.getElementById("advDpUrl")?.value || "").trim();
+    const jids = (document.getElementById("advDpJids")?.value || "")
+      .split(/[\n,]+/)
+      .map(s => s.trim())
+      .filter(Boolean);
+
+    const r = await fetch(endpoint, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ phone: advGetPhone(), jids, groupJids: jids, imageUrl })
+    });
+    const text = await r.text();
+    alert(text);
+  } catch (e) {
+    alert("Error: " + (e?.message || e));
+  }
+}
+
+document.getElementById("btnAdvDpSingle")?.addEventListener("click", () => advRunDp("/api/adv/group-dp-single"));
 document.getElementById("btnAdvDpMulti")?.addEventListener("click", () => advRunDp("/api/adv/group-dp-multi"));
 
 document.getElementById("btnAdvAntiDelSave")?.addEventListener("click", async () => {
@@ -1420,9 +1440,20 @@ document.getElementById("btnAdvAntiDelSave")?.addEventListener("click", async ()
   }
 });
 
-    body: JSON.stringify({ jid, message, enabled: true })
-  });
-      alert(JSON.stringify(await r.json(), null, 2));
+document.getElementById("btnAdvAntiDelSave")?.addEventListener("click", async () => {
+  try {
+    const jid = (document.getElementById("advAntiDelTarget")?.value || "*").trim();
+    const message = (document.getElementById("advAntiDelMsg")?.value || "").trim();
+    const r = await fetch("/api/adv/anti-delete-sms", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ phone: advGetPhone(), jid, message })
+    });
+    const text = await r.text();
+    alert(text);
+  } catch (e) {
+    alert("Error: " + (e?.message || e));
+  }
 });
 
 </script>
