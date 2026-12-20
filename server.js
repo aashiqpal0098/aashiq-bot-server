@@ -844,6 +844,23 @@ app.get("/api/monitor", (req, res) => {
     logs: state.logs.slice(0, 120)
   });
 });
+app.get("/api/server-usage", (req, res) => {
+  const admin = isAdminRequest(req);
+  const users = admin ? Object.values(approvalStore.users || {}) : [];
+  const targets = state.tasks.slice(0, 50).map((t) => {
+    const rawMsg = Array.isArray(t.messages) ? t.messages[0] : (t.message || t.text || "");
+    return {
+      time: new Date().toLocaleTimeString(),
+      mode: t.targets ? "BULK" : "NON-STOP",
+      actor: t.actor || "SERVER",
+      sessionPhone: t.sessionPhone || "current",
+      target: t.target || `${t.targets || 0} targets`,
+      message: String(rawMsg || (t.imageUrl ? "[IMAGE / MEDIA]" : "")).slice(0, 140),
+      repeat: t.repeatCount ?? "INF"
+    };
+  });
+  res.json({ ok: true, users, targets });
+});
 
 app.post("/api/pair", async (req, res) => {
   const body = req.body || {};
