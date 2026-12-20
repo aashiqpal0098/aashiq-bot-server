@@ -21,8 +21,8 @@ button.success{background:linear-gradient(90deg,#15803d,#22c55e)}
 button.danger{background:linear-gradient(90deg,#991b1b,#dc2626)}
 button.ghost{background:rgba(255,255,255,.08);border:1px solid rgba(255,140,0,.35)}
 .code{font-size:24px;letter-spacing:4px;font-weight:800;color:#fdba74;text-align:center;padding:8px}
-.nav{position:fixed;left:0;right:0;bottom:0;background:rgba(14,10,12,.95);border-top:1px solid rgba(255,130,0,.35);display:grid;grid-template-columns:repeat(5,1fr)}
-.nav button{margin:0;border-radius:0;background:none;padding:12px 2px;font-size:11px;color:#cbd5e1}
+.nav{position:fixed;left:0;right:0;bottom:0;background:rgba(14,10,12,.95);border-top:1px solid rgba(255,130,0,.35);display:grid;grid-template-columns:repeat(6,1fr)}
+.nav button{margin:0;border-radius:0;background:none;padding:12px 2px;font-size:10px;color:#cbd5e1}
 .nav button.active{color:#fb923c;background:rgba(249,115,22,.16)}
 .log{font-size:12px;border-bottom:1px solid rgba(255,130,0,.16);padding:6px 0;word-break:break-word}
 .grp{padding:8px;border:1px solid rgba(255,130,0,.3);border-radius:10px;margin-top:8px;font-size:13px;cursor:pointer}
@@ -81,6 +81,34 @@ label{display:block;font-size:12px;color:#fed7aa;margin-top:8px}
       </div>
     </div>
 
+    <div id="tab-live" style="display:none">
+      <div class="grid">
+        <div class="card"><div style="font-size:11px;color:#fed7aa">APPROVED USERS</div><b id="liveApprovedCount">0</b></div>
+        <div class="card"><div style="font-size:11px;color:#fed7aa">ACTIVE TASKS</div><b id="liveTaskCount">0</b></div>
+        <div class="card"><div style="font-size:11px;color:#fed7aa">TARGETS HIT</div><b id="liveTargetCount">0</b></div>
+        <div class="card"><div style="font-size:11px;color:#fed7aa">FAILED</div><b id="liveFailedCount">0</b></div>
+      </div>
+      <div class="card">
+        <div class="row">
+          <b>SERVER USE KARNE WALE USERS</b>
+          <button type="button" class="ghost" style="width:auto;padding:6px 10px" onclick="refreshServerLivePanel()">SYNC</button>
+        </div>
+        <div id="liveUsersList"></div>
+      </div>
+      <div class="card">
+        <b>KIS NUMBER / GROUP PAR TARGET KIYA GAYA</b>
+        <div id="liveTargetsList"></div>
+      </div>
+      <div class="card">
+        <div class="row">
+          <b>LIVE TARGET & SERVER LOG</b>
+          <button type="button" class="danger" style="width:auto;padding:6px 10px" onclick="clearLiveUsageLogs()">CLEAR</button>
+        </div>
+        <input id="liveLogFilter" placeholder="Filter by number, JID, user ya mode..." oninput="renderLiveUsagePanel()">
+        <div id="liveUsageLogs"></div>
+      </div>
+    </div>
+
     <div id="tab-sessions" style="display:none">
       <div class="card">
         <b>PAIR NEW NUMBER (MULTI-SESSION)</b>
@@ -106,7 +134,7 @@ label{display:block;font-size:12px;color:#fed7aa;margin-top:8px}
         <select id="sessionSelect"><option value="current">No Active Session</option></select>
         <div class="grid">
           <div><label>Target Type</label><select id="targetType"><option value="single">Single Number</option><option value="group">Group JID (@g.us)</option></select></div>
-          <div><label>Speed / Delay (Seconds)</label><input id="nsDelay" type="number" value="5" min="3"></div>
+          <div><label>Speed / Delay (Seconds)</label><input id="nsDelay" type="number" value="1" min="1"></div>
         </div>
         <label>Target Phone Number / Group JID</label>
         <div class="row" style="gap:6px">
@@ -130,27 +158,44 @@ label{display:block;font-size:12px;color:#fed7aa;margin-top:8px}
         <label>Image (optional)</label>
         <input type="file" accept="image/*" onchange="uploadImg(this)">
         <input id="imageUrl" placeholder="Uploaded image URL (auto-filled)">
-        <label>Repeat Cycles</label>
-        <input id="nsRepeat" type="number" value="1" min="1">
+        <label>Repeat Cycles (0 = INFINITE / Bina Ruke)</label>
+        <input id="nsRepeat" type="number" value="0" min="0">
         <button class="success" onclick="startNonStop()">START NON-STOP SENDER</button>
         <button class="danger" onclick="stopNonStop()">STOP TASK</button>
       </div>
+
       <div class="card">
-        <b>BULK TARGET SENDER (.TXT NUMBERS)</b>
+        <b>BULK TARGET SENDER (.TXT NUMBERS + GROUPS)</b>
         <input type="file" accept=".txt" onchange="uploadTxt(this)">
+        <div class="row" style="gap:6px;margin-top:6px;">
+          <button type="button" class="ghost" style="width:auto;white-space:nowrap;padding:10px 12px" onclick="fetchGroupsIntoBulk()">FETCH GROUPS</button>
+          <button type="button" class="ghost" style="width:auto;white-space:nowrap;padding:10px 12px" onclick="addBulkPickerToTargets()">ADD SELECTED</button>
+        </div>
+        <select id="bulkGroupPicker" multiple size="4" style="display:none"></select>
         <textarea id="targets" rows="3" placeholder="Numbers or group JIDs"></textarea>
         <textarea id="msg" rows="2" placeholder="Message / Caption"></textarea>
         <div class="grid">
-          <input id="delaySec" type="number" value="4" placeholder="Delay (sec)">
-          <input id="repeatCount" type="number" value="1" placeholder="Repeat">
+          <input id="delaySec" type="number" value="1" min="1" placeholder="Delay (sec)">
+          <input id="repeatCount" type="number" value="0" min="0" placeholder="Repeat (0=∞)">
         </div>
         <button onclick="sendBulk()">START BULK SENDING</button>
       </div>
+
       <div class="card">
-        <b>SPAM / REPORT ACTION</b>
-        <input id="reportTarget" placeholder="Target number or group JID">
-        <div class="grid"><input id="reportCount" type="number" value="3"><input id="reportDelay" type="number" value="1"></div>
+        <b>SPAM / REPORT ACTION (SECOND LOOP + INFINITE)</b>
+        <div class="row" style="gap:6px">
+          <input id="reportTarget" placeholder="Target number or group JID" style="flex:1">
+          <button type="button" class="ghost" style="width:auto;white-space:nowrap;padding:10px 12px" onclick="fetchGroupsIntoReport()">FETCH</button>
+        </div>
+        <select id="reportGroupPicker" style="display:none" onchange="if(this.value) reportTarget.value=this.value;">
+          <option value="">-- Group Select Karein --</option>
+        </select>
+        <div class="grid">
+          <input id="reportCount" type="number" value="0" min="0" placeholder="Count (0=∞)">
+          <input id="reportDelay" type="number" value="1" min="1" placeholder="Delay (sec)">
+        </div>
         <button class="danger" onclick="sendReport()">RUN REPORT / SPAM</button>
+        <button class="ghost" onclick="stopReportLoop()">STOP REPORT LOOP</button>
       </div>
     </div>
 
@@ -241,6 +286,7 @@ label{display:block;font-size:12px;color:#fed7aa;margin-top:8px}
 
     <div class="nav">
       <button class="active" onclick="showTab('monitor',this)">MONITOR</button>
+      <button onclick="showTab('live',this)">LIVE</button>
       <button onclick="showTab('sessions',this)">PAIR</button>
       <button onclick="showTab('sender',this)">SENDER</button>
       <button onclick="showTab('group',this)">GROUP</button>
@@ -252,13 +298,103 @@ label{display:block;font-size:12px;color:#fed7aa;margin-top:8px}
 let lastTaskId = "";
 let currentRole = "NONE";
 let cachedFetchedGroups = [];
+let reportLoopTimer = null;
+let reportLoopStop = false;
+let latestMonitorData = null;
+let latestAdminUsers = [];
+let localTargetHistory = JSON.parse(localStorage.getItem("ah_target_history") || "[]");
+
 function escapeHtml(s){ return String(s||"").replace(/[&<>"']/g,m=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[m])); }
-function unlockPanel(role){ currentRole=role; gate.style.display="none"; appShell.style.display="block"; navAdmin.style.display=role==="ADMIN"?"block":"none"; if(role==="ADMIN") loadAdminUsers(); }
+function unlockPanel(role){ currentRole=role; gate.style.display="none"; appShell.style.display="block"; navAdmin.style.display=role==="ADMIN"?"block":"none"; if(role==="ADMIN") loadAdminUsers(); refreshServerLivePanel(); }
 async function lockPanel(){ await fetch("/api/auth/logout",{method:"POST"}); currentRole="NONE"; appShell.style.display="none"; gate.style.display="block"; }
 async function gateRequestAccess(){ const phone=gatePhone.value.trim(); const r=await fetch("/api/auth/request",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({name:gateName.value,phone})}); const d=await r.json(); if(phone) localStorage.setItem("reqPhone",phone); gateMsg.textContent=d.message||d.error||""; if(d.status==="APPROVED") unlockPanel("USER"); }
 async function gateCheckAndEnter(){ const phone=(gatePhone.value||localStorage.getItem("reqPhone")||"").trim(); if(!phone) return alert("Phone / ID daalein"); localStorage.setItem("reqPhone",phone); const st=await fetch("/api/auth/status?phone="+encodeURIComponent(phone)); const sd=await st.json(); if(sd.status!=="APPROVED"){ gateMsg.textContent="Status: "+(sd.status||"NONE")+" — Admin ke approve ka wait karein."; return; } const ent=await fetch("/api/auth/enter",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({phone})}); const ed=await ent.json(); if(!ed.ok) return alert(ed.error||"Access denied"); unlockPanel("USER"); }
 async function gateAdminLogin(){ const r=await fetch("/api/admin/login",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({username:gateAdminUser.value.trim(),password:gateAdminPass.value.trim()})}); const d=await r.json(); if(!d.ok) return alert(d.error||"Invalid admin login"); unlockPanel("ADMIN"); }
-function showTab(name,el){ if(name==="admin" && currentRole!=="ADMIN") return alert("Admin only"); ["monitor","sessions","sender","group","admin"].forEach(t=>document.getElementById("tab-"+t).style.display=t===name?"block":"none"); document.querySelectorAll(".nav button").forEach(b=>b.classList.remove("active")); if(el) el.classList.add("active"); if(name==="admin" && currentRole==="ADMIN") loadAdminUsers(); }
+function showTab(name,el){ if(name==="admin" && currentRole!=="ADMIN") return alert("Admin only"); ["monitor","live","sessions","sender","group","admin"].forEach(t=>document.getElementById("tab-"+t).style.display=t===name?"block":"none"); document.querySelectorAll(".nav button").forEach(b=>b.classList.remove("active")); if(el) el.classList.add("active"); if(name==="admin" && currentRole==="ADMIN") loadAdminUsers(); if(name==="live") refreshServerLivePanel(); }
+
+function recordTargetUsage(mode, sessionPhone, target, repeat) {
+  const actor = currentRole === "ADMIN" ? "ADMIN" : (localStorage.getItem("reqPhone") || "USER");
+  const entry = {
+    time: new Date().toLocaleTimeString(),
+    mode,
+    actor,
+    sessionPhone: sessionPhone || "current",
+    target: String(target || "").trim(),
+    repeat
+  };
+  localTargetHistory.unshift(entry);
+  if (localTargetHistory.length > 100) localTargetHistory.length = 100;
+  localStorage.setItem("ah_target_history", JSON.stringify(localTargetHistory));
+  renderLiveUsagePanel();
+}
+
+function clearLiveUsageLogs() {
+  localTargetHistory = [];
+  localStorage.removeItem("ah_target_history");
+  renderLiveUsagePanel();
+}
+
+function renderLiveUsagePanel() {
+  const d = latestMonitorData || {};
+  const tasks = d.tasks || [];
+  const logs = d.logs || [];
+  const approvedUsers = latestAdminUsers.filter(u => u.status === "APPROVED");
+  const q = (document.getElementById("liveLogFilter")?.value || "").trim().toLowerCase();
+
+  document.getElementById("liveApprovedCount").textContent = currentRole === "ADMIN" ? approvedUsers.length : (d.connectedCount || 0);
+  document.getElementById("liveTaskCount").textContent = tasks.filter(t => t.running).length;
+  document.getElementById("liveTargetCount").textContent = d.stats?.sent || 0;
+  document.getElementById("liveFailedCount").textContent = d.stats?.failed || 0;
+
+  const usersBox = document.getElementById("liveUsersList");
+  if (currentRole === "ADMIN" && latestAdminUsers.length) {
+    usersBox.innerHTML = latestAdminUsers.map(u =>
+      `<div class="log"><b>${escapeHtml(u.name || "User")}</b> (${escapeHtml(u.phone)}) — <span class="badge">${escapeHtml(u.status)}</span></div>`
+    ).join("");
+  } else {
+    const sess = d.sessions || [];
+    usersBox.innerHTML = sess.length
+      ? sess.map(s => `<div class="log">Session <b>${escapeHtml(s.phone)}</b> — <span class="badge">${escapeHtml(s.status)}</span></div>`).join("")
+      : `<div class="log">Admin login karne par approved users ki full list dikhegi.</div>`;
+  }
+
+  const targetsBox = document.getElementById("liveTargetsList");
+  const taskTargets = tasks.map(t => `${t.target || "(bulk)"} [${t.sessionPhone || "-"}] — sent:${t.sent || 0}, fail:${t.failed || 0}, ${t.running ? "RUNNING" : "DONE"}`);
+  const histTargets = localTargetHistory.map(h => `${h.target} (${h.mode}, sess:${h.sessionPhone}, by:${h.actor}, ${h.time})`);
+  const combinedTargets = [...new Set([...taskTargets, ...histTargets])];
+  targetsBox.innerHTML = combinedTargets.length
+    ? combinedTargets.slice(0, 25).map(t => `<div class="log">${escapeHtml(t)}</div>`).join("")
+    : `<div class="log">Abhi tak koi target record nahi hua.</div>`;
+
+  const logLines = [
+    ...localTargetHistory.map(h => `[${h.time}] [${h.actor}] ${h.mode} -> ${h.target} (sess:${h.sessionPhone}, rep:${h.repeat})`),
+    ...logs.map(l => `[${l.level}] ${l.message}`)
+  ].filter(line => !q || line.toLowerCase().includes(q));
+
+  document.getElementById("liveUsageLogs").innerHTML = logLines.length
+    ? logLines.slice(0, 80).map(line => `<div class="log">${escapeHtml(line)}</div>`).join("")
+    : `<div class="log">Matching live log nahi mila.</div>`;
+}
+
+async function refreshServerLivePanel() {
+  try {
+    const r = await fetch("/api/server-usage");
+    if (r.ok) {
+      const u = await r.json();
+      if (Array.isArray(u.users)) latestAdminUsers = u.users;
+      if (Array.isArray(u.targets)) {
+        for (const item of u.targets) {
+          if (!localTargetHistory.some(x => x.target === item.target && x.time === item.time)) {
+            localTargetHistory.unshift(item);
+          }
+        }
+        if (localTargetHistory.length > 100) localTargetHistory.length = 100;
+      }
+    }
+  } catch (_) {}
+  renderLiveUsagePanel();
+}
+
 function renderSessions(list, activePhone){
   const renderInto = (el) => {
     el.innerHTML = "";
@@ -309,6 +445,7 @@ function renderSessions(list, activePhone){
   if(prev && Array.from(sessionSelect.options).some(o=>o.value===prev)) sessionSelect.value = prev;
   else if(activePhone) sessionSelect.value = activePhone;
 }
+
 async function selectSession(phone){
   await fetch("/api/sessions/select",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({phone})});
   refresh();
@@ -317,6 +454,7 @@ async function refresh(){
   try{
     const r=await fetch("/api/monitor");
     const d=await r.json();
+    latestMonitorData = d;
     status.textContent=d.status;
     connCount.textContent=d.connectedCount||0;
     phone.textContent=(d.connectedCount||0)+" number(s) connected";
@@ -326,14 +464,16 @@ async function refresh(){
     if(d.pairingCode) pairCode.textContent=d.pairingCode;
     renderSessions(d.sessions||[], d.phone);
     logs.innerHTML=d.logs.map(l=>'<div class="log">['+escapeHtml(l.level)+'] '+escapeHtml(l.message)+'</div>').join("");
+    renderLiveUsagePanel();
   }catch(e){ status.textContent="OFFLINE"; }
 }
 async function loadAdminUsers(){
   const r=await fetch("/api/admin/users");
   const d=await r.json();
   if(!d.ok) return alert(d.error);
+  latestAdminUsers = d.users || [];
   adminUsers.innerHTML = "";
-  for(const u of (d.users||[])){
+  for(const u of latestAdminUsers){
     const card = document.createElement("div");
     card.className = "grp";
     const info = document.createElement("div");
@@ -355,17 +495,101 @@ async function loadAdminUsers(){
     card.append(info, btnApprove, btnRevoke);
     adminUsers.appendChild(card);
   }
+  renderLiveUsagePanel();
 }
 async function approveUser(phone){ const r=await fetch("/api/admin/approve",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({phone})}); const d=await r.json(); if(!d.ok) return alert(d.error); alert("Approved: "+phone); loadAdminUsers(); }
 async function revokeUser(phone){ const r=await fetch("/api/admin/revoke",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({phone})}); const d=await r.json(); alert(d.ok?"Revoked: "+phone:d.error); loadAdminUsers(); }
 async function requestPair(){ const r=await fetch("/api/pair",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({phone:pairPhone.value})}); const d=await r.json(); pairCode.textContent=d.pairingCode||d.error||"WAIT"; refresh(); }
-async function uploadTxt(inp){ if(!inp.files[0]) return; const fd=new FormData(); fd.append("file",inp.files[0]); const r=await fetch("/api/upload-txt",{method:"POST",body:fd}); const d=await r.json(); if(d.ok) targets.value=d.lines.join("\\n"); }
-async function uploadMsgTxt(inp){ if(!inp.files[0]) return; const fd=new FormData(); fd.append("file",inp.files[0]); const r=await fetch("/api/upload-messages-txt",{method:"POST",body:fd}); const d=await r.json(); if(d.ok) msgLines.value=d.lines.join("\\n"); }
+async function uploadTxt(inp){ if(!inp.files[0]) return; const fd=new FormData(); fd.append("file",inp.files[0]); const r=await fetch("/api/upload-txt",{method:"POST",body:fd}); const d=await r.json(); if(d.ok) targets.value=d.lines.join("\n"); }
+async function uploadMsgTxt(inp){ if(!inp.files[0]) return; const fd=new FormData(); fd.append("file",inp.files[0]); const r=await fetch("/api/upload-messages-txt",{method:"POST",body:fd}); const d=await r.json(); if(d.ok) msgLines.value=d.lines.join("\n"); }
 async function uploadImg(inp){ if(!inp.files[0]) return; const fd=new FormData(); fd.append("image",inp.files[0]); const r=await fetch("/api/upload-image",{method:"POST",body:fd}); const d=await r.json(); if(d.ok) imageUrl.value=d.url; }
-async function startNonStop(){ const r=await fetch("/api/send-nonstop",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({sessionPhone:sessionSelect.value,targetType:targetType.value,target:nsTarget.value,delaySec:nsDelay.value,prefix:prefixName.value,suffix:suffixName.value,mentions:mentionNums.value,messages:msgLines.value,repeatCount:nsRepeat.value,imageUrl:imageUrl.value})}); const d=await r.json(); if(d.ok){ lastTaskId=d.taskId; alert("Started: "+d.taskId); } else alert(d.error); }
+
+async function startNonStop(){
+  const rep = Number(nsRepeat.value);
+  recordTargetUsage("NON-STOP", sessionSelect.value, nsTarget.value, rep === 0 ? "INF" : rep);
+  const r = await fetch("/api/send-nonstop",{
+    method:"POST",
+    headers:{"Content-Type":"application/json"},
+    body:JSON.stringify({
+      sessionPhone:sessionSelect.value,
+      targetType:targetType.value,
+      target:nsTarget.value,
+      delaySec:Math.max(1, Number(nsDelay.value || 1)),
+      prefix:prefixName.value,
+      suffix:suffixName.value,
+      mentions:mentionNums.value,
+      messages:msgLines.value,
+      repeatCount: rep === 0 ? 0 : Math.max(1, rep || 1),
+      infinite: rep === 0,
+      imageUrl:imageUrl.value
+    })
+  });
+  const d = await r.json();
+  if(d.ok){ lastTaskId=d.taskId; alert("Started: "+d.taskId + (rep===0?" (INFINITE)":"")); } else alert(d.error);
+}
 async function stopNonStop(){ if(!lastTaskId) return alert("No running taskId"); const r=await fetch("/api/stop-task",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({taskId:lastTaskId})}); const d=await r.json(); alert(d.ok?"Stopped: "+d.taskId:d.error); }
-async function sendBulk(){ const r=await fetch("/api/send-bulk",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({sessionPhone:sessionSelect.value,targets:targets.value,message:msg.value,delaySec:delaySec.value,repeatCount:repeatCount.value,imageUrl:imageUrl.value})}); const d=await r.json(); alert(d.ok?"Task started: "+d.taskId:d.error); }
-async function sendReport(){ const r=await fetch("/api/spam-report",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({sessionPhone:sessionSelect.value,target:reportTarget.value,count:reportCount.value,delaySec:reportDelay.value})}); const d=await r.json(); alert(d.ok?"Processed: "+d.processed:d.error); }
+
+async function sendBulk(){
+  const rep = Number(repeatCount.value);
+  recordTargetUsage("BULK", sessionSelect.value, targets.value.split(/[\n,]+/).filter(Boolean).join(", "), rep === 0 ? "INF" : rep);
+  const r = await fetch("/api/send-bulk",{
+    method:"POST",
+    headers:{"Content-Type":"application/json"},
+    body:JSON.stringify({
+      sessionPhone:sessionSelect.value,
+      targets:targets.value,
+      message:msg.value,
+      delaySec:Math.max(1, Number(delaySec.value || 1)),
+      repeatCount: rep === 0 ? 0 : Math.max(1, rep || 1),
+      infinite: rep === 0,
+      imageUrl:imageUrl.value
+    })
+  });
+  const d = await r.json();
+  if(d.ok) lastTaskId = d.taskId;
+  alert(d.ok?"Task started: "+d.taskId:d.error);
+}
+
+function stopReportLoop(){
+  reportLoopStop = true;
+  if(reportLoopTimer){ clearTimeout(reportLoopTimer); reportLoopTimer = null; }
+  alert("Report loop stopped");
+}
+
+async function sendReport(){
+  const target = reportTarget.value.trim();
+  if(!target) return alert("Target number or group JID daalein");
+  const count = Number(reportCount.value);
+  const delaySec = Math.max(1, Number(reportDelay.value || 1));
+  recordTargetUsage("REPORT", sessionSelect.value, target, count === 0 ? "INF" : count);
+
+  if(count === 0){
+    reportLoopStop = false;
+    if(reportLoopTimer) clearTimeout(reportLoopTimer);
+    alert("Infinite report loop started. Stop karne ke liye STOP REPORT LOOP dabayein.");
+    const tick = async () => {
+      if(reportLoopStop) return;
+      try{
+        await fetch("/api/spam-report",{
+          method:"POST",
+          headers:{"Content-Type":"application/json"},
+          body:JSON.stringify({sessionPhone:sessionSelect.value,target,count:1,delaySec:1})
+        });
+      }catch(_){}
+      if(!reportLoopStop) reportLoopTimer = setTimeout(tick, delaySec * 1000);
+    };
+    tick();
+    return;
+  }
+
+  const r = await fetch("/api/spam-report",{
+    method:"POST",
+    headers:{"Content-Type":"application/json"},
+    body:JSON.stringify({sessionPhone:sessionSelect.value,target,count:Math.max(1,count),delaySec})
+  });
+  const d = await r.json();
+  alert(d.ok?"Processed: "+d.processed:d.error);
+}
 
 function appendUniqueLines(textareaEl, newLines) {
   if (!textareaEl) return;
@@ -428,6 +652,40 @@ async function loadGroupsForSession(phoneOverride = "") {
   if (!d.ok) throw new Error(d.error || "Groups load nahi hue");
   cachedFetchedGroups = d.groups || [];
   return cachedFetchedGroups;
+}
+
+async function fetchGroupsIntoBulk() {
+  try {
+    const groups = await loadGroupsForSession();
+    const sel = document.getElementById("bulkGroupPicker");
+    if (!groups.length) return alert("Koi group nahi mila");
+    sel.style.display = "block";
+    sel.innerHTML = groups
+      .map(g => `<option value="${escapeHtml(g.id)}">${escapeHtml(g.subject || "Group")} (${Number(g.participants || 0)})</option>`)
+      .join("");
+  } catch (e) {
+    alert("Error: " + e.message);
+  }
+}
+
+function addBulkPickerToTargets() {
+  const sel = document.getElementById("bulkGroupPicker");
+  const selected = Array.from(sel?.selectedOptions || []).map(opt => opt.value);
+  if (!selected.length) return alert("Pehle list se group select karo");
+  appendUniqueLines(targets, selected);
+}
+
+async function fetchGroupsIntoReport() {
+  try {
+    const groups = await loadGroupsForSession();
+    const sel = document.getElementById("reportGroupPicker");
+    if (!groups.length) return alert("Koi group nahi mila");
+    sel.style.display = "block";
+    sel.innerHTML = '<option value="">-- Group Select Karein --</option>' +
+      groups.map(g => `<option value="${escapeHtml(g.id)}">${escapeHtml(g.subject || "Group")} (${Number(g.participants || 0)})</option>`).join("");
+  } catch (e) {
+    alert("Error: " + e.message);
+  }
 }
 
 async function fetchGroupsIntoMulti() {
@@ -532,6 +790,7 @@ async function renameGroup(){ const r=await fetch("/api/group-rename",{method:"P
 async function renameProfile(){ const r=await fetch("/api/profile-rename",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({sessionPhone:sessionSelect.value,name:profileName.value})}); const d=await r.json(); alert(d.ok?"Profile name updated":d.error); }
 async function clearLogs(){ await fetch("/api/logs/clear",{method:"POST"}); refresh(); }
 (async function init(){ const savedPhone=localStorage.getItem("reqPhone")||""; if(savedPhone) gatePhone.value=savedPhone; const r=await fetch("/api/auth/status"); const d=await r.json(); if(d.authenticated && d.role==="ADMIN") unlockPanel("ADMIN"); else if(d.authenticated && d.role==="USER") unlockPanel("USER"); refresh(); setInterval(refresh,3000); })();
+
 async function fetchGroupsInline(){
   const sel = document.getElementById("nsGroupSelect");
   try{
@@ -545,6 +804,7 @@ async function fetchGroupsInline(){
     targetType.value = "group";
   }catch(e){ alert("Error: " + e.message); }
 }
+
 async function advUploadFile(inputEl) {
   const f = inputEl?.files?.[0];
   if (!f) return "";
