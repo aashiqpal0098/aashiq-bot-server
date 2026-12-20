@@ -1361,6 +1361,19 @@ function attachAutoDelete(sock) {
 // --- AUTO DELETE SYSTEM (END) ---
 // --- ADVANCED GROUP & MEDIA SYSTEM (START) ---
 const ADV_SLEEP = (ms) => new Promise((r) => setTimeout(r, ms));
+function getAdvSock(phone) {
+  if (typeof getSockByPhone === "function") {
+    const s = getSockByPhone(phone);
+    if (s) return s;
+  }
+  if (typeof sessions !== "undefined" && sessions?.get) {
+    if (phone && sessions.get(phone)?.sock) return sessions.get(phone).sock;
+    for (const v of sessions.values()) {
+      if (v?.sock) return v.sock;
+    }
+  }
+  return null;
+}
 
 function resolveActiveSockets(sessionsMapOrArray) {
   if (!sessionsMapOrArray) return [];
@@ -1458,7 +1471,8 @@ async function updateGroupPhotoMulti(sock, groupJids = [], imageInput, delayMs =
 app.post("/api/adv/group-name", async (req, res) => {
   try {
     const { groupJid, name, phone } = req.body || {};
-    const sock = getSockByPhone?.(phone) || entry?.sock;
+    const sock = getAdvSock(phone);
+
     const out = await changeGroupName(sock, groupJid, name);
     res.json(out);
   } catch (e) {
@@ -1469,7 +1483,8 @@ app.post("/api/adv/group-name", async (req, res) => {
 app.post("/api/adv/group-dp-single", async (req, res) => {
   try {
     const { groupJid, imageUrl, phone } = req.body || {};
-    const sock = getSockByPhone?.(phone) || entry?.sock;
+    const sock = getAdvSock(phone);
+
     const out = await updateGroupPhotoSingle(sock, groupJid, imageUrl);
     res.json(out);
   } catch (e) {
@@ -1480,7 +1495,8 @@ app.post("/api/adv/group-dp-single", async (req, res) => {
 app.post("/api/adv/group-dp-multi", async (req, res) => {
   try {
     const { groupJids = [], imageUrl, delayMs = 1500, phone } = req.body || {};
-    const sock = getSockByPhone?.(phone) || entry?.sock;
+    const sock = getAdvSock(phone);
+
     const out = await updateGroupPhotoMulti(sock, groupJids, imageUrl, delayMs);
     res.json({ ok: true, results: out });
   } catch (e) {
