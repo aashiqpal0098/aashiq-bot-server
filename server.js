@@ -1,5 +1,6 @@
 const express = require("express");
 const multer = require("multer");
+const crypto = require("crypto");
 const fs = require("fs");
 const path = require("path");
 const os = require("os");
@@ -14,17 +15,72 @@ const {
 const app = express();
 const PORT = process.env.PORT || 10000;
 const PANEL_TOKEN = (process.env.PANEL_TOKEN || "").trim();
+const ADMIN_USER = (process.env.ADMIN_USER || "AASHIQ").trim();
+const ADMIN_PASS = (process.env.ADMIN_PASS || "SANJU0098@1").trim();
+const ADMIN_SECRET = (process.env.ADMIN_SECRET || "").trim();
+
 const AUTH_DIR = path.join(__dirname, "auth_session");
 const UPLOAD_DIR = path.join(__dirname, "uploads");
+const PUBLIC_DIR = path.join(__dirname, "public");
+const APPROVAL_FILE = path.join(__dirname, "users_approval.json");
+
 fs.mkdirSync(AUTH_DIR, { recursive: true });
 fs.mkdirSync(UPLOAD_DIR, { recursive: true });
+fs.mkdirSync(PUBLIC_DIR, { recursive: true });
 
 app.use(express.json({ limit: "25mb" }));
 app.use(express.urlencoded({ extended: true }));
 app.use("/uploads", express.static(UPLOAD_DIR));
+app.use("/public", express.static(PUBLIC_DIR));
 
 const upload = multer({ dest: UPLOAD_DIR });
 const activeTasks = new Map();
+
+function loadApprovals() {
+  try {
+    if (fs.existsSync(APPROVAL_FILE)) {
+      return JSON.parse(fs.readFileSync(APPROVAL_FILE, "utf8"));
+    }
+  } catch (_) {}
+  return { users: {} };
+}
+
+function saveApprovals(data) {
+  fs.writeFileSync(APPROVAL_FILE, JSON.stringify(data, null, 2));
+}
+
+const approvalStore = loadApprovals();
+
+function hashToken(raw) {
+  return crypto.createHash("sha256").update(String(raw)).digest("hex");
+}
+
+function verifyAdminCredentials(user, pass) {
+  return String(user || "").trim() === ADMIN_USER && String(pass || "").trim() === ADMIN_PASS;
+}
+
+function isAdminRequest(req) {
+  const secret = (
+    req.get("x-admin-secret") ||
+    req.body?.adminSecret ||
+    req.query?.adminSecret ||
+    ""
+  ).trim();
+  if (ADMIN_SECRET && secret === ADMIN_SECRET) return true;
+
+  const user = (req.get("x-admin-user") || req.body?.adminUser || req.query?.adminUser || "").trim();
+  const pass = (req.get("x-admin-pass") || req.body?.adminPass || req.query?.adminPass || "").trim();
+  return verifyAdminCredentials(user, pass);
+}
+
+function getApprovedUser(req) {
+  const rawToken = (req.get("x-user-token") || req.query?.userToken || "").trim();
+  if (!rawToken) return null;
+  const h = hashToken(rawToken);
+  const entry = Object.values(approvalStore.users || {}).find((u) => u.tokenHash === h);
+  if (!entry || entry.status !== "APPROVED") return null;
+  return entry;
+}
 
 const state = {
   startedAt: Date.now(),
@@ -92,14 +148,35 @@ function closeExistingSocket() {
   } catch (_) {}
 }
 
-// Optional API auth when PANEL_TOKEN env var is configured
+// Approval gate: only Admin or Approved User Token can access protected APIs
 app.use("/api", (req, res, next) => {
-  if (!PANEL_TOKEN || req.path === "/monitor") return next();
-  const token = req.get("x-panel-token") || req.query.token || "";
-  if (token !== PANEL_TOKEN) {
-    return res.status(401).json({ ok: false, error: "Unauthorized" });
+  if (
+    req.path === "/monitor" ||
+    req.path === "/auth/request" ||
+    req.path === "/auth/status" ||
+    req.path === "/admin/login" ||
+    req.path.startsWith("/admin/")
+  ) {
+    return next();
   }
-  next();
+
+  if (PANEL_TOKEN) {
+    const pToken = req.get("x-panel-token") || req.query.token || "";
+    if (pToken === PANEL_TOKEN) return next();
+  }
+
+  if (isAdminRequest(req)) return next();
+
+  const approvedUser = getApprovedUser(req);
+  if (approvedUser) {
+    req.approvedUser = approvedUser;
+    return next();
+  }
+
+  return res.status(403).json({
+    ok: false,
+    error: "Approval required. Request access and wait for Admin approval."
+  });
 });
 
 async function startSocket(pairingPhone = null) {
@@ -120,7 +197,7 @@ async function startSocket(pairingPhone = null) {
       auth: authState,
       logger: pino({ level: "silent" }),
       printQRInTerminal: false,
-      browser: ["AASHIQ PANEL", "Chrome", "120.0.0"]
+      browser: ["AASHIQ HATELA", "Chrome", "120.0.0"]
     });
 
     state.sock = sock;
@@ -166,6 +243,91 @@ async function startSocket(pairingPhone = null) {
 
 startSocket();
 
+// ---------------- AUTH & ADMIN ROUTES ----------------
+app.post("/api/admin/login", (req, res) => {
+  const user = String(req.body.username || "").trim();
+  const pass = String(req.body.password || "").trim();
+  if (!verifyAdminCredentials(user, pass)) {
+    return res.status(401).json({ ok: false, error: "Invalid Admin ID or Password" });
+  }
+  addLog("info", `Admin logged in: ${user}`);
+  res.json({ ok: true, admin: ADMIN_USER });
+});
+
+app.post("/api/auth/request", (req, res) => {
+  const phone = String(req.body.phone || "").replace(/\D/g, "");
+  const name = String(req.body.name || "").trim().slice(0, 50);
+  if (!phone || phone.length < 8) {
+    return res.status(400).json({ ok: false, error: "Valid phone/ID required" });
+  }
+
+  const existing = approvalStore.users[phone];
+  if (existing && existing.status === "APPROVED") {
+    return res.json({ ok: true, status: "APPROVED", message: "Already approved. Use your issued user token." });
+  }
+
+  approvalStore.users[phone] = {
+    phone,
+    name: name || "User",
+    status: "PENDING",
+    tokenHash: null,
+    requestedAt: new Date().toISOString(),
+    updatedAt: new Date().toISOString()
+  };
+  saveApprovals(approvalStore);
+  addLog("warn", `Approval requested by ${phone} (${name || "User"})`);
+  res.json({ ok: true, status: "PENDING", message: "Request sent. Wait for Admin approval." });
+});
+
+app.get("/api/auth/status", (req, res) => {
+  const phone = String(req.query.phone || "").replace(/\D/g, "");
+  const entry = approvalStore.users[phone];
+  if (!entry) return res.json({ ok: true, status: "NONE" });
+  res.json({ ok: true, status: entry.status, phone: entry.phone, name: entry.name });
+});
+
+app.get("/api/admin/users", (req, res) => {
+  if (!isAdminRequest(req)) return res.status(401).json({ ok: false, error: "Admin unauthorized" });
+  const list = Object.values(approvalStore.users).map((u) => ({
+    phone: u.phone,
+    name: u.name,
+    status: u.status,
+    requestedAt: u.requestedAt,
+    updatedAt: u.updatedAt
+  }));
+  res.json({ ok: true, users: list });
+});
+
+app.post("/api/admin/approve", (req, res) => {
+  if (!isAdminRequest(req)) return res.status(401).json({ ok: false, error: "Admin unauthorized" });
+  const phone = String(req.body.phone || "").replace(/\D/g, "");
+  const entry = approvalStore.users[phone];
+  if (!entry) return res.status(404).json({ ok: false, error: "User request not found" });
+
+  const rawUserToken = "usr_" + crypto.randomBytes(16).toString("hex");
+  entry.status = "APPROVED";
+  entry.tokenHash = hashToken(rawUserToken);
+  entry.updatedAt = new Date().toISOString();
+  saveApprovals(approvalStore);
+  addLog("info", `Admin APPROVED user ${phone}`);
+
+  res.json({ ok: true, phone, status: "APPROVED", userToken: rawUserToken });
+});
+
+app.post("/api/admin/revoke", (req, res) => {
+  if (!isAdminRequest(req)) return res.status(401).json({ ok: false, error: "Admin unauthorized" });
+  const phone = String(req.body.phone || "").replace(/\D/g, "");
+  const entry = approvalStore.users[phone];
+  if (!entry) return res.status(404).json({ ok: false, error: "User not found" });
+
+  entry.status = "REVOKED";
+  entry.tokenHash = null;
+  entry.updatedAt = new Date().toISOString();
+  saveApprovals(approvalStore);
+  addLog("warn", `Admin REVOKED user ${phone}`);
+  res.json({ ok: true, phone, status: "REVOKED" });
+});
+
 // ---------------- API ROUTES ----------------
 app.get("/api/monitor", (req, res) => {
   const uptimeSec = Math.floor((Date.now() - state.startedAt) / 1000);
@@ -177,7 +339,7 @@ app.get("/api/monitor", (req, res) => {
 
   res.json({
     ok: true,
-    authRequired: Boolean(PANEL_TOKEN),
+    authRequired: true,
     status: state.status,
     phone: state.phone,
     pairingCode: state.pairingCode,
@@ -466,7 +628,7 @@ app.get(["/", "/dashboard"], (req, res) => {
 <html>
 <head>
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>AASHIQ BOT PANEL</title>
+<title>🚩💥AASHIQ HATELA💥🚩</title>
 <style>
 body{margin:0;background:#090d16;color:#e6edf7;font-family:system-ui,sans-serif;padding:14px 14px 78px}
 .card{background:#121a2b;border:1px solid #22304d;border-radius:14px;padding:14px;margin-bottom:12px}
@@ -478,17 +640,18 @@ button{background:#2563eb;border:none;font-weight:700;cursor:pointer}
 button.success{background:#10b981}
 button.danger{background:#dc2626}
 .code{font-size:24px;letter-spacing:4px;font-weight:800;color:#38bdf8;text-align:center;padding:8px}
-.nav{position:fixed;left:0;right:0;bottom:0;background:#0d1322;border-top:1px solid #22304d;display:grid;grid-template-columns:repeat(4,1fr)}
-.nav button{margin:0;border-radius:0;background:none;padding:12px 4px;font-size:12px;color:#94a3b8}
+.nav{position:fixed;left:0;right:0;bottom:0;background:#0d1322;border-top:1px solid #22304d;display:grid;grid-template-columns:repeat(5,1fr)}
+.nav button{margin:0;border-radius:0;background:none;padding:12px 2px;font-size:11px;color:#94a3b8}
 .nav button.active{color:#38bdf8;background:#131d33}
 .log{font-size:12px;border-bottom:1px solid #1d2942;padding:6px 0;word-break:break-word}
 .grp{padding:8px;border:1px solid #22304d;border-radius:10px;margin-top:8px;font-size:13px;cursor:pointer}
 label{display:block;font-size:12px;color:#94a3b8;margin-top:8px}
+.avatar{width:64px;height:64px;border-radius:999px;object-fit:cover;border:2px solid #38bdf8;flex-shrink:0}
 </style>
 </head>
 <body>
   <div class="card row">
-    <div><b>AASHIQ BOT PANEL</b><div id="phone" style="font-size:12px;color:#94a3b8">No session</div></div>
+    <div><b>🚩💥AASHIQ HATELA💥🚩</b><div id="phone" style="font-size:12px;color:#94a3b8">No session</div></div>
     <span id="status" class="badge">CHECKING</span>
   </div>
 
@@ -600,26 +763,72 @@ label{display:block;font-size:12px;color:#94a3b8;margin-top:8px}
     </div>
   </div>
 
+  <div id="tab-admin" style="display:none">
+    <div class="card row" style="justify-content:flex-start;gap:12px">
+      <img
+        id="adminAvatar"
+        class="avatar"
+        src="/public/admin-avatar.jpg"
+        alt="AASHIQ HATELA"
+        onerror="this.src='/uploads/admin-avatar.jpg';this.onerror=function(){this.style.display='none';}"
+      >
+      <div>
+        <b>🚩💥AASHIQ HATELA💥🚩</b>
+        <div style="font-size:12px;color:#94a3b8">Admin Approval Control</div>
+      </div>
+    </div>
+
+    <div class="card">
+      <b>USER ACCESS REQUEST (PENDING APPROVAL)</b>
+      <input id="reqName" placeholder="Aapka naam">
+      <input id="reqPhone" placeholder="Phone / ID (e.g. 919876543210)">
+      <button onclick="requestAccess()">REQUEST APPROVAL</button>
+      <input id="userToken" type="password" placeholder="Approved User Token (Admin se milega)">
+      <div id="reqStatus" style="font-size:12px;color:#94a3b8;margin-top:6px"></div>
+    </div>
+
+    <div class="card">
+      <b>ADMIN LOGIN & APPROVAL PANEL</b>
+      <input id="adminUser" placeholder="Admin ID (AASHIQ)">
+      <input id="adminPass" type="password" placeholder="Admin Password">
+      <button onclick="adminLogin()">LOGIN ADMIN</button>
+      <button class="success" onclick="loadAdminUsers()">LOAD REQUESTS</button>
+      <div id="adminAuthStatus" style="font-size:12px;color:#94a3b8;margin-top:6px"></div>
+      <div id="adminUsers"></div>
+    </div>
+  </div>
+
   <div class="nav">
     <button class="active" onclick="showTab('monitor',this)">MONITOR</button>
     <button onclick="showTab('sessions',this)">PAIR</button>
     <button onclick="showTab('sender',this)">SENDER</button>
     <button onclick="showTab('group',this)">GROUP</button>
+    <button onclick="showTab('admin',this)">ADMIN</button>
   </div>
 
 <script>
 let lastTaskId = "";
+let adminLoggedIn = false;
+
 function escapeHtml(s){
   return String(s||"").replace(/[&<>"']/g,m=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[m]));
 }
 function apiHeaders(extra={}){
   const h = Object.assign({}, extra);
-  const t = panelToken.value.trim();
+  const t = typeof panelToken !== "undefined" ? panelToken.value.trim() : "";
+  const u = typeof userToken !== "undefined" ? userToken.value.trim() : "";
+  const au = typeof adminUser !== "undefined" ? adminUser.value.trim() : "";
+  const ap = typeof adminPass !== "undefined" ? adminPass.value.trim() : "";
   if(t) h["x-panel-token"] = t;
+  if(u) h["x-user-token"] = u;
+  if(au && ap){
+    h["x-admin-user"] = au;
+    h["x-admin-pass"] = ap;
+  }
   return h;
 }
 function showTab(name, el){
-  ["monitor","sessions","sender","group"].forEach(t=>{
+  ["monitor","sessions","sender","group","admin"].forEach(t=>{
     document.getElementById("tab-"+t).style.display = t===name ? "block" : "none";
   });
   document.querySelectorAll(".nav button").forEach(b=>b.classList.remove("active"));
@@ -639,6 +848,62 @@ async function refresh(){
     if(d.pairingCode) pairCode.textContent = d.pairingCode;
     logs.innerHTML = d.logs.map(l=>'<div class="log">['+escapeHtml(l.level)+'] '+escapeHtml(l.message)+'</div>').join("");
   }catch(e){ status.textContent = "OFFLINE"; }
+}
+async function adminLogin(){
+  const r = await fetch("/api/admin/login",{
+    method:"POST",
+    headers:{"Content-Type":"application/json"},
+    body:JSON.stringify({username:adminUser.value.trim(),password:adminPass.value.trim()})
+  });
+  const d = await r.json();
+  if(!d.ok){
+    adminLoggedIn = false;
+    adminAuthStatus.textContent = d.error || "Login failed";
+    return alert(d.error || "Login failed");
+  }
+  adminLoggedIn = true;
+  adminAuthStatus.textContent = "Logged in as " + d.admin;
+  loadAdminUsers();
+}
+async function requestAccess(){
+  const r = await fetch("/api/auth/request",{
+    method:"POST",
+    headers:{"Content-Type":"application/json"},
+    body:JSON.stringify({name:reqName.value,phone:reqPhone.value})
+  });
+  const d = await r.json();
+  reqStatus.textContent = d.message || d.error || "";
+}
+async function loadAdminUsers(){
+  const r = await fetch("/api/admin/users",{headers:apiHeaders()});
+  const d = await r.json();
+  if(!d.ok) return alert(d.error);
+  adminUsers.innerHTML = d.users.map(u=>
+    '<div class="grp"><b>'+escapeHtml(u.name)+'</b> ('+escapeHtml(u.phone)+') - <b>'+escapeHtml(u.status)+'</b>'+
+    '<button onclick="approveUser(\\''+escapeHtml(u.phone)+'\\')">APPROVE & GET TOKEN</button>'+
+    '<button class="danger" onclick="revokeUser(\\''+escapeHtml(u.phone)+'\\')">REVOKE</button></div>'
+  ).join("");
+}
+async function approveUser(phone){
+  const r = await fetch("/api/admin/approve",{
+    method:"POST",
+    headers:apiHeaders({"Content-Type":"application/json"}),
+    body:JSON.stringify({phone})
+  });
+  const d = await r.json();
+  if(!d.ok) return alert(d.error);
+  prompt("Approved! User ko yeh token dein:", d.userToken);
+  loadAdminUsers();
+}
+async function revokeUser(phone){
+  const r = await fetch("/api/admin/revoke",{
+    method:"POST",
+    headers:apiHeaders({"Content-Type":"application/json"}),
+    body:JSON.stringify({phone})
+  });
+  const d = await r.json();
+  alert(d.ok ? "Revoked: " + phone : d.error);
+  loadAdminUsers();
 }
 async function requestPair(){
   const r = await fetch("/api/pair",{method:"POST",headers:apiHeaders({"Content-Type":"application/json"}),body:JSON.stringify({phone:pairPhone.value})});
