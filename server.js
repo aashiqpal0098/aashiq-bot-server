@@ -1366,25 +1366,30 @@ function advGetPhone() {
 }
 
 document.getElementById("btnAdvMultiName")?.addEventListener("click", async () => {
-  const fileUrl = await advUploadFile(document.getElementById("advMultiNameFile"));
-  const defName = (document.getElementById("advMultiNameDefault")?.value || "").trim();
-  const delayMs = Number(document.getElementById("advMultiNameDelay")?.value || 1500);
-  let raw = (document.getElementById("advMultiNameList")?.value || "").trim();
-  if (!raw && fileUrl) {
-    const txt = await (await fetch(fileUrl)).text();
-    raw = txt;
-  }
-  const items = raw.split(/\r?\n/).map(s => s.trim()).filter(Boolean).map(line => {
-    const [groupJid, ...rest] = line.split("|");
-    return { groupJid: (groupJid || "").trim(), name: (rest.join("|") || defName).trim() };
-  }).filter(x => x.groupJid && x.name);
+  try {
+    const fileUrl = await advUploadFile(document.getElementById("advMultiNameFile"));
+    const defName = (document.getElementById("advMultiNameDefault")?.value || "").trim();
+    const delayMs = Number(document.getElementById("advMultiNameDelay")?.value || 1500);
+    let raw = (document.getElementById("advMultiNameList")?.value || "").trim();
+    if (!raw && fileUrl) {
+      const txt = await (await fetch(fileUrl)).text();
+      raw = txt;
+    }
+    const items = raw.split(/\r?\n/).map(s => s.trim()).filter(Boolean).map(line => {
+      const [groupJid, ...rest] = line.split("|");
+      return { groupJid: (groupJid || "").trim(), name: (rest.join("|") || defName).trim() };
+    }).filter(x => x.groupJid && x.name);
 
-  const r = await fetch("/api/adv/group-name-multi", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ phone: advGetPhone(), items, delayMs })
-  });
-  alert(JSON.stringify(await r.json(), null, 2));
+    const r = await fetch("/api/adv/group-name-multi", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ phone: advGetPhone(), items, delayMs })
+    });
+    const text = await r.text();
+    alert(text);
+  } catch (e) {
+    alert("Error: " + (e?.message || e));
+  }
 });
 
 async function advRunDp(endpoint) {
@@ -1396,20 +1401,25 @@ async function advRunDp(endpoint) {
   const r = await fetch(endpoint, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ phone: advGetPhone(), jids, groupJids: jids, imageUrl })
-  });
-  alert(JSON.stringify(await r.json(), null, 2));
-}
-
-document.getElementById("btnAdvDpSingle")?.addEventListener("click", () => advRunDp("/api/adv/group-dp-single"));
+    document.getElementById("btnAdvDpSingle")?.addEventListener("click", () => advRunDp("/api/adv/group-dp-single"));
 document.getElementById("btnAdvDpMulti")?.addEventListener("click", () => advRunDp("/api/adv/group-dp-multi"));
 
 document.getElementById("btnAdvAntiDelSave")?.addEventListener("click", async () => {
-  const jid = (document.getElementById("advAntiDelTarget")?.value || "*").trim();
-  const message = (document.getElementById("advAntiDelMsg")?.value || "").trim();
-  const r = await fetch("/api/adv/anti-delete-sms", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
+  try {
+    const jid = (document.getElementById("advAntiDelTarget")?.value || "*").trim();
+    const message = (document.getElementById("advAntiDelMsg")?.value || "").trim();
+    const r = await fetch("/api/adv/anti-delete-sms", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ phone: advGetPhone(), jid, message })
+    });
+    const text = await r.text();
+    alert(text);
+  } catch (e) {
+    alert("Error: " + (e?.message || e));
+  }
+});
+
     body: JSON.stringify({ jid, message, enabled: true })
   });
       alert(JSON.stringify(await r.json(), null, 2));
