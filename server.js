@@ -29,6 +29,9 @@ const KEEP_ALIVE_URL = (
   ""
 ).trim();
 
+const MAX_UPLOAD_BYTES = Math.max(20, Number(process.env.MAX_UPLOAD_MB || 80)) * 1024 * 1024;
+const MAX_FILE_AGE_MS = Math.max(1, Number(process.env.UPLOAD_MAX_AGE_HOURS || 6)) * 60 * 60 * 1000;
+
 const BASE_AUTH_DIR = path.join(__dirname, "auth_sessions");
 const LEGACY_AUTH_DIR = path.join(__dirname, "auth_session");
 const UPLOAD_DIR = path.join(__dirname, "uploads");
@@ -90,14 +93,29 @@ function pickSession(requestedPhone) {
   return getConnectedSessions()[0] || null;
 }
 
+function getUploadUsageBytes() {
+  let total = 0;
+  try {
+    for (const file of fs.readdirSync(UPLOAD_DIR)) {
+      const full = path.join(UPLOAD_DIR, file);
+      const st = fs.statSync(full);
+      if (st.isFile()) total += st.size;
+    }
+  } catch (_) {}
+  return total;
+}
+
 // Health endpoint for external monitors (e.g., UptimeRobot) & self-ping
 app.get("/health", (req, res) => {
   const connected = getConnectedSessions();
+  const usedMb = Number((getUploadUsageBytes() / 1024 / 1024).toFixed(2));
   res.json({
     ok: true,
     status: connected.length ? "CONNECTED" : "DISCONNECTED",
     connectedCount: connected.length,
     connectedPhones: connected.map((s) => s.phone),
+    uploadUsedMb: usedMb,
+    uploadLimitMb: Number((MAX_UPLOAD_BYTES / 1024 / 1024).toFixed(0)),
     uptimeSec: Math.floor(process.uptime()),
     ramMb: Number((process.memoryUsage().rss / 1024 / 1024).toFixed(1))
   });
@@ -250,27 +268,67 @@ function addLog(level, message) {
     level,
     message
   });
-  if (state.logs.length > 200) state.logs.length = 200;
+  if (state.logs.length > 180) state.logs.length = 180;
 }
 
-function cleanupStorage() {
+function cleanupStorage(forceBudget = false) {
   try {
     const now = Date.now();
-    const maxAgeMs = 24 * 60 * 60 * 1000;
-    const files = fs.readdirSync(UPLOAD_DIR);
+    const entries = [];
+    let totalBytes = 0;
+
+    for (const file of fs.readdirSync(UPLOAD_DIR)) {
+      const full = path.join(UPLOAD_DIR, file);
+      let st;
+      try {
+        st = fs.statSync(full);
+      } catch (_) {
+        continue;
+      }
+      if (!st.isFile()) continue;
+      totalBytes += st.size;
+      entries.push({ file, full, size: st.size, mtimeMs: st.mtimeMs });
+    }
+
     let removed = 0;
 
-    for (const file of files) {
-      const full = path.join(UPLOAD_DIR, file);
-      const stat = fs.statSync(full);
-      if (stat.isFile() && now - stat.mtimeMs > maxAgeMs) {
-        fs.unlinkSync(full);
-        removed += 1;
+    // 1. Delete old or multer temp files
+    for (const item of entries) {
+      const isTemp = !item.file.includes(".");
+      if (isTemp || now - item.mtimeMs > MAX_FILE_AGE_MS) {
+        try {
+          fs.unlinkSync(item.full);
+          totalBytes -= item.size;
+          item.deleted = true;
+          removed += 1;
+        } catch (_) {}
       }
     }
 
-    if (state.tasks.length > 30) state.tasks.length = 30;
-    if (removed > 0) addLog("info", `Auto-cleaned ${removed} old upload(s).`);
+    // 2. Proactive budget cleanup before storage fills up (target 60% of MAX_UPLOAD_BYTES)
+    const targetBytes = Math.floor(MAX_UPLOAD_BYTES * 0.6);
+    if (forceBudget || totalBytes > MAX_UPLOAD_BYTES) {
+      const remaining = entries
+        .filter((e) => !e.deleted)
+        .sort((a, b) => a.mtimeMs - b.mtimeMs);
+      for (const item of remaining) {
+        if (totalBytes <= targetBytes) break;
+        try {
+          fs.unlinkSync(item.full);
+          totalBytes -= item.size;
+          item.deleted = true;
+          removed += 1;
+        } catch (_) {}
+      }
+    }
+
+    // 3. Cap in-memory task history & logs
+    if (state.tasks.length > 25) state.tasks.length = 25;
+    if (state.logs.length > 180) state.logs.length = 180;
+
+    if (removed > 0) {
+      addLog("info", `Auto-cleaned ${removed} upload file(s). Used: ${(totalBytes / 1024 / 1024).toFixed(1)}MB`);
+    }
   } catch (err) {
     addLog("warn", `Cleanup skipped: ${err.message}`);
   }
@@ -334,6 +392,10 @@ function closeSessionSocket(entry) {
     if (typeof oldSock.ws?.close === "function") oldSock.ws.close();
     else if (typeof oldSock.end === "function") oldSock.end(new Error("Replaced socket"));
   } catch (_) {}
+}
+
+function isDeadSocketError(detail) {
+  return /closed|connection|not open|stream|timed out|socket/i.test(String(detail || ""));
 }
 
 // Approval gate: only Admin or Approved User session can access protected APIs
@@ -645,6 +707,7 @@ app.get("/api/monitor", (req, res) => {
     uptime: `${h}:${m}:${s}`,
     cpuPct: Number(Math.min(99, load * 25).toFixed(1)),
     ramMb: Number((mem.rss / 1024 / 1024).toFixed(1)),
+    uploadUsedMb: Number((getUploadUsageBytes() / 1024 / 1024).toFixed(1)),
     stats: state.stats,
     tasks: state.tasks.slice(0, 20),
     logs: state.logs.slice(0, 120)
@@ -700,6 +763,7 @@ app.post("/api/upload-messages-txt", upload.single("file"), (req, res) => {
 
 app.post("/api/upload-image", upload.single("image"), (req, res) => {
   if (!req.file) return res.status(400).json({ ok: false, error: "No image uploaded" });
+  cleanupStorage(true);
   const ext = path.extname(req.file.originalname || ".jpg") || ".jpg";
   const finalName = `${Date.now()}${ext}`;
   const dest = path.join(UPLOAD_DIR, finalName);
@@ -791,6 +855,12 @@ app.post("/api/send-nonstop", async (req, res) => {
           task.failed += 1;
           const detail = err?.output?.payload?.message || err?.data?.tag || err.message;
           addLog("error", `[${sess.phone}] Failed ${targetJid}: ${detail}`);
+          if (isDeadSocketError(detail)) {
+            sess.status = "DISCONNECTED";
+            addLog("warn", `[${sess.phone}] Socket looks dead; stopping task & reconnecting.`);
+            ctrl.stop = true;
+            setTimeout(() => startSessionSocket(sess.phone, { pairing: false, freshAuth: false }), 2500);
+          }
         }
         if (!ctrl.stop) await sleep(delaySec * 1000);
       }
@@ -821,13 +891,16 @@ app.post("/api/send-bulk", async (req, res) => {
   if (!message && !imageFile) return res.status(400).json({ ok: false, error: "Message or image required" });
 
   const taskId = `task-${Date.now()}`;
+  const ctrl = { stop: false };
+  activeTasks.set(taskId, ctrl);
   const task = { id: taskId, sessionPhone: sess.phone, targets: targets.length, repeatCount, delaySec, sent: 0, failed: 0, running: true };
   state.tasks.unshift(task);
   res.json({ ok: true, taskId });
 
   (async () => {
-    for (let r = 0; r < repeatCount; r++) {
+    for (let r = 0; r < repeatCount && !ctrl.stop; r++) {
       for (const jid of targets) {
+        if (ctrl.stop) break;
         try {
           if (imageFile && fs.existsSync(imageFile)) {
             await sess.sock.sendMessage(jid, { image: fs.readFileSync(imageFile), caption: message || undefined });
@@ -841,12 +914,19 @@ app.post("/api/send-bulk", async (req, res) => {
         } catch (err) {
           state.stats.failed += 1;
           task.failed += 1;
-          addLog("error", `[${sess.phone}] Failed ${jid}: ${err.message}`);
+          const detail = err?.output?.payload?.message || err?.data?.tag || err.message;
+          addLog("error", `[${sess.phone}] Failed ${jid}: ${detail}`);
+          if (isDeadSocketError(detail)) {
+            sess.status = "DISCONNECTED";
+            ctrl.stop = true;
+            setTimeout(() => startSessionSocket(sess.phone, { pairing: false, freshAuth: false }), 2500);
+          }
         }
-        await sleep(delaySec * 1000);
+        if (!ctrl.stop) await sleep(delaySec * 1000);
       }
     }
     task.running = false;
+    activeTasks.delete(taskId);
     addLog("info", `Task ${taskId} finished`);
   })();
 });
@@ -1005,7 +1085,7 @@ label{display:block;font-size:12px;color:#fed7aa;margin-top:8px}
         <div class="card"><div style="font-size:11px;color:#fed7aa">UPTIME</div><b id="uptime">00:00:00</b></div>
         <div class="card"><div style="font-size:11px;color:#fed7aa">CONNECTED NOS</div><b id="connCount">0</b></div>
         <div class="card"><div style="font-size:11px;color:#fed7aa">SENT</div><b id="sent">0</b></div>
-        <div class="card"><div style="font-size:11px;color:#fed7aa">CPU / RAM</div><b id="cpuram">0% / 0MB</b></div>
+        <div class="card"><div style="font-size:11px;color:#fed7aa">UPLOADS / RAM</div><b id="cpuram">0MB / 0MB</b></div>
       </div>
       <div class="card">
         <b>CONNECTED NUMBERS LIST</b>
@@ -1152,7 +1232,7 @@ async function refresh(){
     connCount.textContent=d.connectedCount||0;
     phone.textContent=(d.connectedCount||0)+" number(s) connected";
     uptime.textContent=d.uptime;
-    cpuram.textContent=d.cpuPct+"% / "+d.ramMb+"MB";
+    cpuram.textContent=(d.uploadUsedMb||0)+"MB / "+(d.ramMb||0)+"MB";
     sent.textContent=d.stats.sent;
     if(d.pairingCode) pairCode.textContent=d.pairingCode;
     renderSessions(d.sessions||[], d.phone);
@@ -1187,9 +1267,11 @@ process.on("unhandledRejection", (reason) => {
   addLog("error", `unhandledRejection: ${reason?.message || String(reason)}`);
 });
 
-cleanupStorage();
-setInterval(cleanupStorage, 30 * 60 * 1000);
+// Auto-clean uploads every 10 minutes + proactive budget guard
+cleanupStorage(true);
+setInterval(() => cleanupStorage(true), 10 * 60 * 1000);
 
+// Self-ping every 4 minutes (requires KEEP_ALIVE_URL or RENDER_EXTERNAL_URL)
 if (KEEP_ALIVE_URL) {
   setInterval(async () => {
     try {
