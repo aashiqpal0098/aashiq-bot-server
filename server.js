@@ -52,10 +52,16 @@ app.get("/admin-banner.svg", (req, res) => {
         <stop offset="48%" stop-color="#b91c1c"/>
         <stop offset="100%" stop-color="#0b080a"/>
       </radialGradient>
+      <clipPath id="ahClip">
+        <circle cx="710" cy="245" r="128"/>
+      </clipPath>
     </defs>
     <rect width="900" height="520" fill="url(#g)"/>
     <circle cx="710" cy="245" r="128" fill="#181010" stroke="#fb923c" stroke-width="6"/>
     <text x="710" y="264" text-anchor="middle" fill="#fff" font-size="56" font-weight="900" font-family="system-ui,sans-serif">AH</text>
+    <rect x="582" y="117" width="256" height="256" fill="#0b080a" clip-path="url(#ahClip)"/>
+    <image href="/public/admin-avatar.jpg" x="582" y="117" width="256" height="256" preserveAspectRatio="xMidYMid meet" clip-path="url(#ahClip)"/>
+    <circle cx="710" cy="245" r="128" fill="none" stroke="#fb923c" stroke-width="6"/>
     <text x="48" y="105" fill="#fde68a" font-size="42" font-weight="900" font-family="system-ui,sans-serif">BAJRANG FIGHTER</text>
     <text x="48" y="235" fill="#fdba74" font-size="54" font-weight="900" font-family="system-ui,sans-serif">AASHIQ ROMIYO</text>
     <text x="48" y="365" fill="#fed7aa" font-size="40" font-weight="900" font-family="system-ui,sans-serif">FIGHTER ON TABAHI</text>
@@ -763,7 +769,7 @@ button.ghost{background:rgba(255,255,255,.08);border:1px solid rgba(255,140,0,.3
 .log{font-size:12px;border-bottom:1px solid rgba(255,130,0,.16);padding:6px 0;word-break:break-word}
 .grp{padding:8px;border:1px solid rgba(255,130,0,.3);border-radius:10px;margin-top:8px;font-size:13px;cursor:pointer}
 label{display:block;font-size:12px;color:#fed7aa;margin-top:8px}
-.avatar{width:68px;height:68px;border-radius:999px;object-fit:cover;border:2px solid #fb923c;flex-shrink:0}
+.avatar{width:68px;height:68px;border-radius:999px;object-fit:contain;background:#0b080a;border:2px solid #fb923c;flex-shrink:0}
 </style>
 </head>
 <body>
@@ -918,7 +924,7 @@ label{display:block;font-size:12px;color:#fed7aa;margin-top:8px}
       <div class="card row" style="justify-content:flex-start;gap:12px">
         <img
           class="avatar"
-          src="/public/admin-banner.jpg"
+          src="/public/admin-avatar.jpg"
           alt="AASHIQ HATELA"
           onerror="this.onerror=null;this.src='/admin-banner.svg';"
         >
