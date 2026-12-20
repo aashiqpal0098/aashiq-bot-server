@@ -29,12 +29,13 @@ const KEEP_ALIVE_URL = (
   ""
 ).trim();
 
-const AUTH_DIR = path.join(__dirname, "auth_session");
+const BASE_AUTH_DIR = path.join(__dirname, "auth_sessions");
+const LEGACY_AUTH_DIR = path.join(__dirname, "auth_session");
 const UPLOAD_DIR = path.join(__dirname, "uploads");
 const PUBLIC_DIR = path.join(__dirname, "public");
 const APPROVAL_FILE = path.join(__dirname, "users_approval.json");
 
-fs.mkdirSync(AUTH_DIR, { recursive: true });
+fs.mkdirSync(BASE_AUTH_DIR, { recursive: true });
 fs.mkdirSync(UPLOAD_DIR, { recursive: true });
 fs.mkdirSync(PUBLIC_DIR, { recursive: true });
 
@@ -43,11 +44,60 @@ app.use(express.urlencoded({ extended: true }));
 app.use("/uploads", express.static(UPLOAD_DIR));
 app.use("/public", express.static(PUBLIC_DIR));
 
+const sessions = new Map();
+let activeSessionPhone = null;
+let socketQueue = Promise.resolve();
+
+function enqueueSocket(fn) {
+  socketQueue = socketQueue.then(fn, fn);
+  return socketQueue;
+}
+
+function getSessionDir(phone) {
+  const clean = String(phone || "").replace(/\D/g, "");
+  return path.join(BASE_AUTH_DIR, `session_${clean}`);
+}
+
+function ensureSessionEntry(phone) {
+  const clean = String(phone || "").replace(/\D/g, "");
+  if (!sessions.has(clean)) {
+    sessions.set(clean, {
+      phone: clean,
+      sock: null,
+      status: "DISCONNECTED",
+      pairingCode: null,
+      starting: false,
+      pairingMode: false,
+      connectedAt: null
+    });
+  }
+  return sessions.get(clean);
+}
+
+function getConnectedSessions() {
+  return Array.from(sessions.values()).filter((s) => s.status === "CONNECTED" && s.sock);
+}
+
+function pickSession(requestedPhone) {
+  const clean = String(requestedPhone || "").replace(/\D/g, "");
+  if (clean && clean !== "current" && sessions.has(clean)) {
+    return sessions.get(clean);
+  }
+  if (activeSessionPhone && sessions.has(activeSessionPhone)) {
+    const cur = sessions.get(activeSessionPhone);
+    if (cur.status === "CONNECTED" && cur.sock) return cur;
+  }
+  return getConnectedSessions()[0] || null;
+}
+
 // Health endpoint for external monitors (e.g., UptimeRobot) & self-ping
 app.get("/health", (req, res) => {
+  const connected = getConnectedSessions();
   res.json({
     ok: true,
-    status: state?.status || "BOOTING",
+    status: connected.length ? "CONNECTED" : "DISCONNECTED",
+    connectedCount: connected.length,
+    connectedPhones: connected.map((s) => s.phone),
     uptimeSec: Math.floor(process.uptime()),
     ramMb: Number((process.memoryUsage().rss / 1024 / 1024).toFixed(1))
   });
@@ -188,23 +238,10 @@ function isAdminRequest(req) {
 
 const state = {
   startedAt: Date.now(),
-  sock: null,
-  status: "DISCONNECTED",
-  phone: null,
-  pairingCode: null,
-  starting: false,
-  pairingMode: false,
   stats: { sent: 0, images: 0, failed: 0, reports: 0 },
   tasks: [],
   logs: []
 };
-
-let socketQueue = Promise.resolve();
-
-function enqueueSocket(fn) {
-  socketQueue = socketQueue.then(fn, fn);
-  return socketQueue;
-}
 
 function addLog(level, message) {
   state.logs.unshift({
@@ -252,6 +289,21 @@ function normalizeGroupJid(input) {
   return clean.endsWith("@g.us") ? clean : "";
 }
 
+async function resolveRecipientJid(sock, rawInput) {
+  const clean = String(rawInput || "").trim();
+  if (!clean) return "";
+  if (clean.endsWith("@g.us")) return clean;
+  const digits = clean.replace(/\D/g, "");
+  if (!digits) return "";
+  try {
+    const res = await sock?.onWhatsApp?.(digits);
+    const match = Array.isArray(res) ? res.find((r) => r.exists) : null;
+    return match?.jid || `${digits}@s.whatsapp.net`;
+  } catch (_) {
+    return `${digits}@s.whatsapp.net`;
+  }
+}
+
 function buildFormattedMessage(line, prefix, suffix) {
   const parts = [];
   if (prefix) parts.push(prefix);
@@ -271,9 +323,10 @@ function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-function closeExistingSocket() {
-  const oldSock = state.sock;
-  state.sock = null;
+function closeSessionSocket(entry) {
+  const oldSock = entry?.sock;
+  if (!entry) return;
+  entry.sock = null;
   if (!oldSock) return;
   try {
     oldSock.ev?.removeAllListeners?.("connection.update");
@@ -287,6 +340,7 @@ function closeExistingSocket() {
 app.use("/api", (req, res, next) => {
   if (
     req.path === "/monitor" ||
+    req.path === "/sessions" ||
     req.path === "/auth/request" ||
     req.path === "/auth/status" ||
     req.path === "/auth/enter" ||
@@ -316,19 +370,30 @@ app.use("/api", (req, res, next) => {
   });
 });
 
-async function startSocket(pairingPhone = null) {
-  if (state.starting && !pairingPhone) return;
+async function startSessionSocket(phone, { pairing = false, freshAuth = false } = {}) {
+  const cleanPhone = String(phone || "").replace(/\D/g, "");
+  if (!cleanPhone || cleanPhone.length < 8) return null;
+
+  const entry = ensureSessionEntry(cleanPhone);
+  if (entry.starting && !pairing) return entry;
 
   return enqueueSocket(async () => {
-    state.starting = true;
+    entry.starting = true;
     try {
-      closeExistingSocket();
+      closeSessionSocket(entry);
+      const authDir = getSessionDir(cleanPhone);
 
-      const { state: authState, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
+      if (freshAuth) {
+        fs.rmSync(authDir, { recursive: true, force: true });
+      }
+      fs.mkdirSync(authDir, { recursive: true });
+
+      const { state: authState, saveCreds } = await useMultiFileAuthState(authDir);
       const { version } = await fetchLatestBaileysVersion();
 
-      state.status = "CONNECTING";
-      addLog("info", `Starting Baileys v${version.join(".")}...`);
+      entry.status = "CONNECTING";
+      entry.pairingMode = Boolean(pairing);
+      addLog("info", `[${cleanPhone}] Starting Baileys v${version.join(".")}...`);
 
       const sock = makeWASocket({
         version,
@@ -338,57 +403,88 @@ async function startSocket(pairingPhone = null) {
         browser: ["Mac OS", "Chrome", "124.0.0"]
       });
 
-      state.sock = sock;
+      entry.sock = sock;
       sock.ev.on("creds.update", saveCreds);
 
-      if (pairingPhone && !authState.creds.registered) {
-        const digits = String(pairingPhone).replace(/\D/g, "");
+      if (pairing && !authState.creds.registered) {
         await sleep(2500);
-        const code = await sock.requestPairingCode(digits);
-        state.pairingCode = String(code || "").trim();
-        addLog("info", `Pairing code generated for ${digits}: ${state.pairingCode}`);
+        const code = await sock.requestPairingCode(cleanPhone);
+        entry.pairingCode = String(code || "").trim();
+        addLog("info", `[${cleanPhone}] Pairing code: ${entry.pairingCode}`);
       }
 
       sock.ev.on("connection.update", async (update) => {
-        if (state.sock !== sock) return;
+        if (entry.sock !== sock) return;
         const { connection, lastDisconnect } = update;
         if (connection === "open") {
-          state.status = "CONNECTED";
-          state.pairingCode = null;
-          state.pairingMode = false;
-          state.phone = sock.user?.id?.split(":")[0] || null;
-          addLog("info", `WhatsApp connected: ${state.phone || "OK"}`);
+          entry.status = "CONNECTED";
+          entry.pairingCode = null;
+          entry.pairingMode = false;
+          entry.connectedAt = Date.now();
+          activeSessionPhone = cleanPhone;
+          addLog("info", `[${cleanPhone}] WhatsApp connected.`);
         } else if (connection === "close") {
-          state.status = "DISCONNECTED";
+          entry.status = "DISCONNECTED";
           const code = lastDisconnect?.error?.output?.statusCode;
-          addLog("warn", `Connection closed (code: ${code || "unknown"})`);
+          addLog("warn", `[${cleanPhone}] Connection closed (code: ${code || "unknown"})`);
           if (code === 515 || code === DisconnectReason.restartRequired) {
-            state.pairingMode = false;
-            addLog("info", "Restarting socket for 515 handshake...");
-            setTimeout(() => startSocket(), 1500);
+            entry.pairingMode = false;
+            setTimeout(() => startSessionSocket(cleanPhone, { pairing: false, freshAuth: false }), 1500);
             return;
           }
-          if (state.pairingMode) return;
+          if (entry.pairingMode) return;
           if (code !== DisconnectReason.loggedOut) {
-            setTimeout(() => startSocket(), 4000);
+            setTimeout(() => startSessionSocket(cleanPhone, { pairing: false, freshAuth: false }), 4000);
           } else {
-            fs.rmSync(AUTH_DIR, { recursive: true, force: true });
-            fs.mkdirSync(AUTH_DIR, { recursive: true });
-            state.phone = null;
-            addLog("warn", "Logged out. Auth folder cleared for fresh pairing.");
+            fs.rmSync(authDir, { recursive: true, force: true });
+            fs.mkdirSync(authDir, { recursive: true });
+            addLog("warn", `[${cleanPhone}] Logged out. Session auth cleared.`);
           }
         }
       });
+
+      return entry;
     } catch (err) {
-      state.status = "ERROR";
-      addLog("error", `Socket error: ${err.message}`);
+      entry.status = "ERROR";
+      addLog("error", `[${cleanPhone}] Socket error: ${err.message}`);
+      return entry;
     } finally {
-      state.starting = false;
+      entry.starting = false;
     }
   });
 }
 
-startSocket();
+function loadSavedSessionsOnBoot() {
+  try {
+    if (fs.existsSync(LEGACY_AUTH_DIR)) {
+      const hasCreds = fs.existsSync(path.join(LEGACY_AUTH_DIR, "creds.json"));
+      if (hasCreds) {
+        const legacyDest = getSessionDir("legacy");
+        if (!fs.existsSync(legacyDest)) {
+          fs.cpSync(LEGACY_AUTH_DIR, legacyDest, { recursive: true });
+        }
+        ensureSessionEntry("legacy");
+        startSessionSocket("legacy", { pairing: false, freshAuth: false });
+      }
+    }
+
+    const dirs = fs.readdirSync(BASE_AUTH_DIR);
+    for (const dir of dirs) {
+      if (!dir.startsWith("session_")) continue;
+      const phone = dir.replace("session_", "").replace(/\D/g, "");
+      if (!phone || phone === "legacy") continue;
+      const credsPath = path.join(BASE_AUTH_DIR, dir, "creds.json");
+      if (fs.existsSync(credsPath)) {
+        ensureSessionEntry(phone);
+        startSessionSocket(phone, { pairing: false, freshAuth: false });
+      }
+    }
+  } catch (err) {
+    addLog("warn", `Session boot scan warning: ${err.message}`);
+  }
+}
+
+loadSavedSessionsOnBoot();
 
 // ---------------- AUTH & ADMIN ROUTES ----------------
 app.post("/api/admin/login", (req, res) => {
@@ -504,6 +600,23 @@ app.post("/api/admin/revoke", (req, res) => {
 });
 
 // ---------------- API ROUTES ----------------
+app.get("/api/sessions", (req, res) => {
+  const list = Array.from(sessions.values()).map((s) => ({
+    phone: s.phone,
+    status: s.status,
+    pairingCode: s.pairingCode,
+    connectedAt: s.connectedAt
+  }));
+  const connected = list.filter((s) => s.status === "CONNECTED");
+  res.json({
+    ok: true,
+    activePhone: activeSessionPhone,
+    connectedCount: connected.length,
+    totalCount: list.length,
+    sessions: list
+  });
+});
+
 app.get("/api/monitor", (req, res) => {
   const uptimeSec = Math.floor((Date.now() - state.startedAt) / 1000);
   const h = String(Math.floor(uptimeSec / 3600)).padStart(2, "0");
@@ -512,12 +625,23 @@ app.get("/api/monitor", (req, res) => {
   const mem = process.memoryUsage();
   const load = os.loadavg()[0] || 0;
 
+  const list = Array.from(sessions.values()).map((item) => ({
+    phone: item.phone,
+    status: item.status,
+    pairingCode: item.pairingCode,
+    connectedAt: item.connectedAt
+  }));
+  const connected = list.filter((item) => item.status === "CONNECTED");
+  const current = pickSession(activeSessionPhone);
+
   res.json({
     ok: true,
     authRequired: true,
-    status: state.status,
-    phone: state.phone,
-    pairingCode: state.pairingCode,
+    status: connected.length ? "CONNECTED" : (current?.status || "DISCONNECTED"),
+    phone: current?.phone || null,
+    connectedCount: connected.length,
+    sessions: list,
+    pairingCode: current?.pairingCode || null,
     uptime: `${h}:${m}:${s}`,
     cpuPct: Number(Math.min(99, load * 25).toFixed(1)),
     ramMb: Number((mem.rss / 1024 / 1024).toFixed(1)),
@@ -533,70 +657,29 @@ app.post("/api/pair", async (req, res) => {
     return res.status(400).json({ ok: false, error: "Valid phone number required" });
   }
 
-  if (state.starting) {
-    return res.json({ ok: true, pairingCode: state.pairingCode, status: "CONNECTING" });
+  const entry = ensureSessionEntry(phone);
+  if (entry.starting) {
+    return res.json({ ok: true, phone, pairingCode: entry.pairingCode, status: "CONNECTING" });
   }
 
-  state.starting = true;
-  state.pairingCode = null;
-  state.pairingMode = true;
-  state.status = "CONNECTING";
+  entry.pairingCode = null;
+  entry.status = "CONNECTING";
 
   try {
-    await enqueueSocket(async () => {
-      closeExistingSocket();
-      fs.rmSync(AUTH_DIR, { recursive: true, force: true });
-      fs.mkdirSync(AUTH_DIR, { recursive: true });
-
-      const { state: authState, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
-      const { version } = await fetchLatestBaileysVersion();
-
-      const sock = makeWASocket({
-        version,
-        auth: authState,
-        logger: pino({ level: "silent" }),
-        printQRInTerminal: false,
-        browser: ["Mac OS", "Chrome", "124.0.0"]
-      });
-
-      state.sock = sock;
-      sock.ev.on("creds.update", saveCreds);
-
-      sock.ev.on("connection.update", async (update) => {
-        if (state.sock !== sock) return;
-        const { connection, lastDisconnect } = update;
-        if (connection === "open") {
-          state.status = "CONNECTED";
-          state.pairingCode = null;
-          state.pairingMode = false;
-          state.phone = sock.user?.id?.split(":")[0] || null;
-          addLog("info", `WhatsApp connected: ${state.phone || "OK"}`);
-        } else if (connection === "close") {
-          state.status = "DISCONNECTED";
-          const code = lastDisconnect?.error?.output?.statusCode;
-          addLog("warn", `Connection closed (code: ${code || "unknown"})`);
-          if (code === 515 || code === DisconnectReason.restartRequired) {
-            state.pairingMode = false;
-            addLog("info", "Restarting socket for 515 handshake...");
-            setTimeout(() => startSocket(), 1500);
-          }
-        }
-      });
-
-      await sleep(2500);
-      const code = await sock.requestPairingCode(phone);
-      state.pairingCode = String(code || "").trim();
-      addLog("info", `Pairing code generated for ${phone}: ${state.pairingCode}`);
-    });
-
-    res.json({ ok: true, pairingCode: state.pairingCode, status: state.status });
+    await startSessionSocket(phone, { pairing: true, freshAuth: true });
+    res.json({ ok: true, phone, pairingCode: entry.pairingCode, status: entry.status });
   } catch (err) {
-    state.status = "ERROR";
-    addLog("error", `Pairing error: ${err.message}`);
+    entry.status = "ERROR";
+    addLog("error", `[${phone}] Pairing error: ${err.message}`);
     res.status(500).json({ ok: false, error: err.message });
-  } finally {
-    state.starting = false;
   }
+});
+
+app.post("/api/sessions/select", (req, res) => {
+  const phone = String(req.body.phone || "").replace(/\D/g, "");
+  if (!sessions.has(phone)) return res.status(404).json({ ok: false, error: "Session not found" });
+  activeSessionPhone = phone;
+  res.json({ ok: true, activePhone: activeSessionPhone });
 });
 
 app.post("/api/upload-txt", upload.single("file"), (req, res) => {
@@ -633,13 +716,17 @@ app.post("/api/stop-task", (req, res) => {
 });
 
 app.post("/api/send-nonstop", async (req, res) => {
-  if (!state.sock || state.status !== "CONNECTED") {
-    return res.status(400).json({ ok: false, error: "WhatsApp not connected" });
+  const sess = pickSession(req.body.sessionPhone);
+  if (!sess || !sess.sock || sess.status !== "CONNECTED") {
+    return res.status(400).json({ ok: false, error: "Selected WhatsApp session not connected" });
   }
 
   const targetType = String(req.body.targetType || "single");
   const rawTarget = String(req.body.target || "").trim();
-  const targetJid = targetType === "group" ? normalizeGroupJid(rawTarget) : normalizeJid(rawTarget);
+  const targetJid = targetType === "group"
+    ? normalizeGroupJid(rawTarget)
+    : await resolveRecipientJid(sess.sock, rawTarget);
+
   if (!targetJid) {
     return res.status(400).json({ ok: false, error: "Invalid target number or @g.us group JID" });
   }
@@ -647,7 +734,7 @@ app.post("/api/send-nonstop", async (req, res) => {
   const prefix = String(req.body.prefix || "").trim();
   const suffix = String(req.body.suffix || "").trim();
   const mentions = parseMentions(req.body.mentions);
-  const delaySec = Math.max(1, Number(req.body.delaySec || 5));
+  const delaySec = Math.max(3, Number(req.body.delaySec || 5));
   const repeatCount = Math.max(1, Math.min(500, Number(req.body.repeatCount || 1)));
   const imageUrl = String(req.body.imageUrl || "").trim();
   const imageFile = imageUrl ? path.join(UPLOAD_DIR, path.basename(imageUrl)) : "";
@@ -668,6 +755,7 @@ app.post("/api/send-nonstop", async (req, res) => {
 
   const task = {
     id: taskId,
+    sessionPhone: sess.phone,
     target: targetJid,
     lines: queueLines.length,
     repeatCount,
@@ -686,22 +774,23 @@ app.post("/api/send-nonstop", async (req, res) => {
         const text = buildFormattedMessage(line, prefix, suffix);
         try {
           if (imageFile && fs.existsSync(imageFile)) {
-            await state.sock.sendMessage(targetJid, {
+            await sess.sock.sendMessage(targetJid, {
               image: fs.readFileSync(imageFile),
               caption: text || undefined,
               mentions
             });
             state.stats.images += 1;
           } else {
-            await state.sock.sendMessage(targetJid, { text, mentions });
+            await sess.sock.sendMessage(targetJid, { text, mentions });
           }
           state.stats.sent += 1;
           task.sent += 1;
-          addLog("info", `Non-stop sent to ${targetJid} (${r + 1}/${repeatCount})`);
+          addLog("info", `[${sess.phone}] Sent to ${targetJid} (${r + 1}/${repeatCount})`);
         } catch (err) {
           state.stats.failed += 1;
           task.failed += 1;
-          addLog("error", `Non-stop failed ${targetJid}: ${err.message}`);
+          const detail = err?.output?.payload?.message || err?.data?.tag || err.message;
+          addLog("error", `[${sess.phone}] Failed ${targetJid}: ${detail}`);
         }
         if (!ctrl.stop) await sleep(delaySec * 1000);
       }
@@ -713,8 +802,9 @@ app.post("/api/send-nonstop", async (req, res) => {
 });
 
 app.post("/api/send-bulk", async (req, res) => {
-  if (!state.sock || state.status !== "CONNECTED") {
-    return res.status(400).json({ ok: false, error: "WhatsApp not connected" });
+  const sess = pickSession(req.body.sessionPhone);
+  if (!sess || !sess.sock || sess.status !== "CONNECTED") {
+    return res.status(400).json({ ok: false, error: "Selected WhatsApp session not connected" });
   }
 
   const targetsRaw = Array.isArray(req.body.targets)
@@ -722,28 +812,16 @@ app.post("/api/send-bulk", async (req, res) => {
     : String(req.body.targets || "").split(/[\n,]+/);
   const targets = targetsRaw.map(normalizeJid).filter(Boolean);
   const message = String(req.body.message || "").trim();
-  const delaySec = Math.max(0, Number(req.body.delaySec || 2));
+  const delaySec = Math.max(3, Number(req.body.delaySec || 4));
   const repeatCount = Math.max(1, Math.min(500, Number(req.body.repeatCount || 1)));
   const imageUrl = String(req.body.imageUrl || "").trim();
   const imageFile = imageUrl ? path.join(UPLOAD_DIR, path.basename(imageUrl)) : "";
 
-  if (!targets.length) {
-    return res.status(400).json({ ok: false, error: "No valid target numbers/groups" });
-  }
-  if (!message && !imageFile) {
-    return res.status(400).json({ ok: false, error: "Message or image required" });
-  }
+  if (!targets.length) return res.status(400).json({ ok: false, error: "No valid target numbers/groups" });
+  if (!message && !imageFile) return res.status(400).json({ ok: false, error: "Message or image required" });
 
   const taskId = `task-${Date.now()}`;
-  const task = {
-    id: taskId,
-    targets: targets.length,
-    repeatCount,
-    delaySec,
-    sent: 0,
-    failed: 0,
-    running: true
-  };
+  const task = { id: taskId, sessionPhone: sess.phone, targets: targets.length, repeatCount, delaySec, sent: 0, failed: 0, running: true };
   state.tasks.unshift(task);
   res.json({ ok: true, taskId });
 
@@ -752,23 +830,20 @@ app.post("/api/send-bulk", async (req, res) => {
       for (const jid of targets) {
         try {
           if (imageFile && fs.existsSync(imageFile)) {
-            await state.sock.sendMessage(jid, {
-              image: fs.readFileSync(imageFile),
-              caption: message || undefined
-            });
+            await sess.sock.sendMessage(jid, { image: fs.readFileSync(imageFile), caption: message || undefined });
             state.stats.images += 1;
           } else {
-            await state.sock.sendMessage(jid, { text: message });
+            await sess.sock.sendMessage(jid, { text: message });
           }
           state.stats.sent += 1;
           task.sent += 1;
-          addLog("info", `Sent to ${jid} (${r + 1}/${repeatCount})`);
+          addLog("info", `[${sess.phone}] Sent to ${jid} (${r + 1}/${repeatCount})`);
         } catch (err) {
           state.stats.failed += 1;
           task.failed += 1;
-          addLog("error", `Failed ${jid}: ${err.message}`);
+          addLog("error", `[${sess.phone}] Failed ${jid}: ${err.message}`);
         }
-        if (delaySec > 0) await sleep(delaySec * 1000);
+        await sleep(delaySec * 1000);
       }
     }
     task.running = false;
@@ -777,74 +852,76 @@ app.post("/api/send-bulk", async (req, res) => {
 });
 
 app.post("/api/spam-report", async (req, res) => {
-  if (!state.sock || state.status !== "CONNECTED") {
-    return res.status(400).json({ ok: false, error: "WhatsApp not connected" });
+  const sess = pickSession(req.body.sessionPhone);
+  if (!sess || !sess.sock || sess.status !== "CONNECTED") {
+    return res.status(400).json({ ok: false, error: "Selected WhatsApp session not connected" });
   }
   const jid = normalizeJid(req.body.target);
   const count = Math.max(1, Math.min(50, Number(req.body.count || 3)));
-  const delaySec = Math.max(0, Number(req.body.delaySec || 1));
+  const delaySec = Math.max(1, Number(req.body.delaySec || 1));
   if (!jid) return res.status(400).json({ ok: false, error: "Invalid target" });
 
   let okCount = 0;
   for (let i = 0; i < count; i++) {
-    try {
-      addLog("warn", `Report/spam log marker ${i + 1}/${count} for ${jid}`);
-      state.stats.reports += 1;
-      okCount += 1;
-    } catch (err) {
-      addLog("error", `Report error on ${jid}: ${err.message}`);
-    }
-    if (delaySec > 0) await sleep(delaySec * 1000);
+    addLog("warn", `[${sess.phone}] Report/spam log marker ${i + 1}/${count} for ${jid}`);
+    state.stats.reports += 1;
+    okCount += 1;
+    await sleep(delaySec * 1000);
   }
   res.json({ ok: true, processed: okCount, target: jid, note: "Logged only (no native Baileys report API)" });
 });
 
 app.get("/api/groups", async (req, res) => {
-  if (!state.sock || state.status !== "CONNECTED") {
-    return res.status(400).json({ ok: false, error: "WhatsApp not connected" });
+  const sess = pickSession(req.query.sessionPhone);
+  if (!sess || !sess.sock || sess.status !== "CONNECTED") {
+    return res.status(400).json({ ok: false, error: "Selected WhatsApp session not connected" });
   }
   try {
-    const groups = await state.sock.groupFetchAllParticipating();
-    const list = Object.values(groups).map((g) => ({
+    let groups = await sess.sock.groupFetchAllParticipating();
+    if (!groups || !Object.keys(groups).length) {
+      await sleep(1500);
+      groups = await sess.sock.groupFetchAllParticipating();
+    }
+    const list = Object.values(groups || {}).map((g) => ({
       id: g.id,
       subject: g.subject,
       participants: g.participants?.length || 0
     }));
-    res.json({ ok: true, groups: list });
+    res.json({ ok: true, sessionPhone: sess.phone, groups: list });
   } catch (err) {
     res.status(500).json({ ok: false, error: err.message });
   }
 });
 
 app.post("/api/group-rename", async (req, res) => {
-  if (!state.sock || state.status !== "CONNECTED") {
-    return res.status(400).json({ ok: false, error: "WhatsApp not connected" });
+  const sess = pickSession(req.body.sessionPhone);
+  if (!sess || !sess.sock || sess.status !== "CONNECTED") {
+    return res.status(400).json({ ok: false, error: "Selected WhatsApp session not connected" });
   }
   const jid = normalizeGroupJid(req.body.groupId);
   const name = String(req.body.name || "").trim();
-  if (!jid || !name) {
-    return res.status(400).json({ ok: false, error: "Valid @g.us Group ID & name required" });
-  }
+  if (!jid || !name) return res.status(400).json({ ok: false, error: "Valid @g.us Group ID & name required" });
 
   try {
-    await state.sock.groupUpdateSubject(jid, name);
-    addLog("info", `Renamed group ${jid} -> ${name}`);
+    await sess.sock.groupUpdateSubject(jid, name);
+    addLog("info", `[${sess.phone}] Renamed group ${jid} -> ${name}`);
     res.json({ ok: true });
   } catch (err) {
-    addLog("error", `Rename failed: ${err.message}`);
+    addLog("error", `[${sess.phone}] Rename failed: ${err.message}`);
     res.status(500).json({ ok: false, error: err.message });
   }
 });
 
 app.post("/api/profile-rename", async (req, res) => {
-  if (!state.sock || state.status !== "CONNECTED") {
-    return res.status(400).json({ ok: false, error: "WhatsApp not connected" });
+  const sess = pickSession(req.body.sessionPhone);
+  if (!sess || !sess.sock || sess.status !== "CONNECTED") {
+    return res.status(400).json({ ok: false, error: "Selected WhatsApp session not connected" });
   }
   const name = String(req.body.name || "").trim();
   if (!name) return res.status(400).json({ ok: false, error: "Profile name required" });
   try {
-    await state.sock.updateProfileName(name);
-    addLog("info", `Updated profile name -> ${name}`);
+    await sess.sock.updateProfileName(name);
+    addLog("info", `[${sess.phone}] Updated profile name -> ${name}`);
     res.json({ ok: true });
   } catch (err) {
     res.status(500).json({ ok: false, error: err.message });
@@ -919,16 +996,20 @@ label{display:block;font-size:12px;color:#fed7aa;margin-top:8px}
 
   <div id="appShell" style="display:none">
     <div class="card row">
-      <div><b>🚩💥AASHIQ HATELA💥🚩</b><div id="phone" style="font-size:12px;color:#fed7aa">No session</div></div>
+      <div><b>🚩💥AASHIQ HATELA💥🚩</b><div id="phone" style="font-size:12px;color:#fed7aa">0 numbers connected</div></div>
       <span id="status" class="badge">CHECKING</span>
     </div>
 
     <div id="tab-monitor">
       <div class="grid">
         <div class="card"><div style="font-size:11px;color:#fed7aa">UPTIME</div><b id="uptime">00:00:00</b></div>
-        <div class="card"><div style="font-size:11px;color:#fed7aa">CPU / RAM</div><b id="cpuram">0% / 0MB</b></div>
+        <div class="card"><div style="font-size:11px;color:#fed7aa">CONNECTED NOS</div><b id="connCount">0</b></div>
         <div class="card"><div style="font-size:11px;color:#fed7aa">SENT</div><b id="sent">0</b></div>
-        <div class="card"><div style="font-size:11px;color:#fed7aa">IMAGES</div><b id="images">0</b></div>
+        <div class="card"><div style="font-size:11px;color:#fed7aa">CPU / RAM</div><b id="cpuram">0% / 0MB</b></div>
+      </div>
+      <div class="card">
+        <b>CONNECTED NUMBERS LIST</b>
+        <div id="sessionList"></div>
       </div>
       <div class="card">
         <b>LIVE LOGS</b>
@@ -939,10 +1020,14 @@ label{display:block;font-size:12px;color:#fed7aa;margin-top:8px}
 
     <div id="tab-sessions" style="display:none">
       <div class="card">
-        <b>PAIRING CODE (8-DIGIT / WA CODE)</b>
+        <b>PAIR NEW NUMBER (MULTI-SESSION)</b>
         <input id="pairPhone" placeholder="917084856843">
         <button onclick="requestPair()">GET PAIRING CODE</button>
         <div id="pairCode" class="code">--------</div>
+      </div>
+      <div class="card">
+        <b>ALL PAIRED NUMBERS</b>
+        <div id="pairSessionList"></div>
       </div>
       <div class="card">
         <b>PROFILE NAME CHANGER</b>
@@ -955,10 +1040,10 @@ label{display:block;font-size:12px;color:#fed7aa;margin-top:8px}
       <div class="card">
         <b>NON-STOP TXT & MESSAGE SENDER</b>
         <label>Active WhatsApp Session</label>
-        <select id="sessionSelect"><option value="current">Current Session</option></select>
+        <select id="sessionSelect"><option value="current">No Active Session</option></select>
         <div class="grid">
           <div><label>Target Type</label><select id="targetType"><option value="single">Single Number</option><option value="group">Group JID (@g.us)</option></select></div>
-          <div><label>Speed / Delay (Seconds)</label><input id="nsDelay" type="number" value="5" min="1"></div>
+          <div><label>Speed / Delay (Seconds)</label><input id="nsDelay" type="number" value="5" min="3"></div>
         </div>
         <label>Target Phone Number / Group JID</label>
         <input id="nsTarget" placeholder="919876543210 ya 120363...@g.us">
@@ -986,7 +1071,7 @@ label{display:block;font-size:12px;color:#fed7aa;margin-top:8px}
         <textarea id="targets" rows="3" placeholder="Numbers or group JIDs"></textarea>
         <textarea id="msg" rows="2" placeholder="Message / Caption"></textarea>
         <div class="grid">
-          <input id="delaySec" type="number" value="2" placeholder="Delay (sec)">
+          <input id="delaySec" type="number" value="4" placeholder="Delay (sec)">
           <input id="repeatCount" type="number" value="1" placeholder="Repeat">
         </div>
         <button onclick="sendBulk()">START BULK SENDING</button>
@@ -1042,21 +1127,52 @@ async function gateRequestAccess(){ const phone=gatePhone.value.trim(); const r=
 async function gateCheckAndEnter(){ const phone=(gatePhone.value||localStorage.getItem("reqPhone")||"").trim(); if(!phone) return alert("Phone / ID daalein"); localStorage.setItem("reqPhone",phone); const st=await fetch("/api/auth/status?phone="+encodeURIComponent(phone)); const sd=await st.json(); if(sd.status!=="APPROVED"){ gateMsg.textContent="Status: "+(sd.status||"NONE")+" — Admin ke approve ka wait karein."; return; } const ent=await fetch("/api/auth/enter",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({phone})}); const ed=await ent.json(); if(!ed.ok) return alert(ed.error||"Access denied"); unlockPanel("USER"); }
 async function gateAdminLogin(){ const r=await fetch("/api/admin/login",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({username:gateAdminUser.value.trim(),password:gateAdminPass.value.trim()})}); const d=await r.json(); if(!d.ok) return alert(d.error||"Invalid admin login"); unlockPanel("ADMIN"); }
 function showTab(name,el){ if(name==="admin" && currentRole!=="ADMIN") return alert("Admin only"); ["monitor","sessions","sender","group","admin"].forEach(t=>document.getElementById("tab-"+t).style.display=t===name?"block":"none"); document.querySelectorAll(".nav button").forEach(b=>b.classList.remove("active")); if(el) el.classList.add("active"); if(name==="admin" && currentRole==="ADMIN") loadAdminUsers(); }
-async function refresh(){ try{ const r=await fetch("/api/monitor"); const d=await r.json(); status.textContent=d.status; phone.textContent=d.phone?"Connected: "+d.phone:"Not connected"; sessionSelect.options[0].textContent=d.phone?("ACTIVE ("+d.phone+")"):"No Active Session"; uptime.textContent=d.uptime; cpuram.textContent=d.cpuPct+"% / "+d.ramMb+"MB"; sent.textContent=d.stats.sent; images.textContent=d.stats.images; if(d.pairingCode) pairCode.textContent=d.pairingCode; logs.innerHTML=d.logs.map(l=>'<div class="log">['+escapeHtml(l.level)+'] '+escapeHtml(l.message)+'</div>').join(""); }catch(e){ status.textContent="OFFLINE"; } }
+function renderSessions(list, activePhone){
+  const html = (list||[]).length
+    ? list.map(s=>'<div class="grp" onclick="selectSession(\\''+escapeHtml(s.phone)+'\\')"><b>'+escapeHtml(s.phone)+'</b> — <span class="badge">'+escapeHtml(s.status)+'</span>'+(s.phone===activePhone?' <small style="color:#fdba74">(ACTIVE)</small>':'')+'</div>').join("")
+    : '<div class="log">Koi number paired nahi hai</div>';
+  sessionList.innerHTML = html;
+  pairSessionList.innerHTML = html;
+  const prev = sessionSelect.value;
+  sessionSelect.innerHTML = list.length
+    ? list.map(s=>'<option value="'+escapeHtml(s.phone)+'">'+escapeHtml(s.phone)+' ('+escapeHtml(s.status)+')</option>').join("")
+    : '<option value="current">No Active Session</option>';
+  if(prev && Array.from(sessionSelect.options).some(o=>o.value===prev)) sessionSelect.value = prev;
+  else if(activePhone) sessionSelect.value = activePhone;
+}
+async function selectSession(phone){
+  await fetch("/api/sessions/select",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({phone})});
+  refresh();
+}
+async function refresh(){
+  try{
+    const r=await fetch("/api/monitor");
+    const d=await r.json();
+    status.textContent=d.status;
+    connCount.textContent=d.connectedCount||0;
+    phone.textContent=(d.connectedCount||0)+" number(s) connected";
+    uptime.textContent=d.uptime;
+    cpuram.textContent=d.cpuPct+"% / "+d.ramMb+"MB";
+    sent.textContent=d.stats.sent;
+    if(d.pairingCode) pairCode.textContent=d.pairingCode;
+    renderSessions(d.sessions||[], d.phone);
+    logs.innerHTML=d.logs.map(l=>'<div class="log">['+escapeHtml(l.level)+'] '+escapeHtml(l.message)+'</div>').join("");
+  }catch(e){ status.textContent="OFFLINE"; }
+}
 async function loadAdminUsers(){ const r=await fetch("/api/admin/users"); const d=await r.json(); if(!d.ok) return alert(d.error); adminUsers.innerHTML=d.users.map(u=>'<div class="grp"><b>'+escapeHtml(u.name)+'</b> ('+escapeHtml(u.phone)+') - <b>'+escapeHtml(u.status)+'</b><button onclick="approveUser(\\''+escapeHtml(u.phone)+'\\')">APPROVE</button><button class="danger" onclick="revokeUser(\\''+escapeHtml(u.phone)+'\\')">REVOKE</button></div>').join(""); }
 async function approveUser(phone){ const r=await fetch("/api/admin/approve",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({phone})}); const d=await r.json(); if(!d.ok) return alert(d.error); alert("Approved: "+phone); loadAdminUsers(); }
 async function revokeUser(phone){ const r=await fetch("/api/admin/revoke",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({phone})}); const d=await r.json(); alert(d.ok?"Revoked: "+phone:d.error); loadAdminUsers(); }
-async function requestPair(){ const r=await fetch("/api/pair",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({phone:pairPhone.value})}); const d=await r.json(); pairCode.textContent=d.pairingCode||d.error||"WAIT"; }
+async function requestPair(){ const r=await fetch("/api/pair",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({phone:pairPhone.value})}); const d=await r.json(); pairCode.textContent=d.pairingCode||d.error||"WAIT"; refresh(); }
 async function uploadTxt(inp){ if(!inp.files[0]) return; const fd=new FormData(); fd.append("file",inp.files[0]); const r=await fetch("/api/upload-txt",{method:"POST",body:fd}); const d=await r.json(); if(d.ok) targets.value=d.lines.join("\\n"); }
 async function uploadMsgTxt(inp){ if(!inp.files[0]) return; const fd=new FormData(); fd.append("file",inp.files[0]); const r=await fetch("/api/upload-messages-txt",{method:"POST",body:fd}); const d=await r.json(); if(d.ok) msgLines.value=d.lines.join("\\n"); }
 async function uploadImg(inp){ if(!inp.files[0]) return; const fd=new FormData(); fd.append("image",inp.files[0]); const r=await fetch("/api/upload-image",{method:"POST",body:fd}); const d=await r.json(); if(d.ok) imageUrl.value=d.url; }
-async function startNonStop(){ const r=await fetch("/api/send-nonstop",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({targetType:targetType.value,target:nsTarget.value,delaySec:nsDelay.value,prefix:prefixName.value,suffix:suffixName.value,mentions:mentionNums.value,messages:msgLines.value,repeatCount:nsRepeat.value,imageUrl:imageUrl.value})}); const d=await r.json(); if(d.ok){ lastTaskId=d.taskId; alert("Started: "+d.taskId); } else alert(d.error); }
+async function startNonStop(){ const r=await fetch("/api/send-nonstop",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({sessionPhone:sessionSelect.value,targetType:targetType.value,target:nsTarget.value,delaySec:nsDelay.value,prefix:prefixName.value,suffix:suffixName.value,mentions:mentionNums.value,messages:msgLines.value,repeatCount:nsRepeat.value,imageUrl:imageUrl.value})}); const d=await r.json(); if(d.ok){ lastTaskId=d.taskId; alert("Started: "+d.taskId); } else alert(d.error); }
 async function stopNonStop(){ if(!lastTaskId) return alert("No running taskId"); const r=await fetch("/api/stop-task",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({taskId:lastTaskId})}); const d=await r.json(); alert(d.ok?"Stopped: "+d.taskId:d.error); }
-async function sendBulk(){ const r=await fetch("/api/send-bulk",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({targets:targets.value,message:msg.value,delaySec:delaySec.value,repeatCount:repeatCount.value,imageUrl:imageUrl.value})}); const d=await r.json(); alert(d.ok?"Task started: "+d.taskId:d.error); }
-async function sendReport(){ const r=await fetch("/api/spam-report",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({target:reportTarget.value,count:reportCount.value,delaySec:reportDelay.value})}); const d=await r.json(); alert(d.ok?"Processed: "+d.processed:d.error); }
-async function fetchGroups(){ const r=await fetch("/api/groups"); const d=await r.json(); if(!d.ok) return alert(d.error); const box=document.getElementById("groupList"); box.innerHTML=d.groups.map(g=>'<div class="grp" data-gid="'+escapeHtml(g.id)+'"><b>'+escapeHtml(g.subject)+'</b><br><small>'+escapeHtml(g.id)+' ('+Number(g.participants||0)+')</small></div>').join(""); box.querySelectorAll(".grp").forEach(el=>el.onclick=()=>groupId.value=el.dataset.gid||""); }
-async function renameGroup(){ const r=await fetch("/api/group-rename",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({groupId:groupId.value,name:groupName.value})}); const d=await r.json(); alert(d.ok?"Group renamed":d.error); }
-async function renameProfile(){ const r=await fetch("/api/profile-rename",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({name:profileName.value})}); const d=await r.json(); alert(d.ok?"Profile name updated":d.error); }
+async function sendBulk(){ const r=await fetch("/api/send-bulk",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({sessionPhone:sessionSelect.value,targets:targets.value,message:msg.value,delaySec:delaySec.value,repeatCount:repeatCount.value,imageUrl:imageUrl.value})}); const d=await r.json(); alert(d.ok?"Task started: "+d.taskId:d.error); }
+async function sendReport(){ const r=await fetch("/api/spam-report",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({sessionPhone:sessionSelect.value,target:reportTarget.value,count:reportCount.value,delaySec:reportDelay.value})}); const d=await r.json(); alert(d.ok?"Processed: "+d.processed:d.error); }
+async function fetchGroups(){ const r=await fetch("/api/groups?sessionPhone="+encodeURIComponent(sessionSelect.value)); const d=await r.json(); if(!d.ok) return alert(d.error); const box=document.getElementById("groupList"); box.innerHTML=d.groups.map(g=>'<div class="grp" data-gid="'+escapeHtml(g.id)+'"><b>'+escapeHtml(g.subject)+'</b><br><small>'+escapeHtml(g.id)+' ('+Number(g.participants||0)+')</small></div>').join(""); box.querySelectorAll(".grp").forEach(el=>el.onclick=()=>groupId.value=el.dataset.gid||""); }
+async function renameGroup(){ const r=await fetch("/api/group-rename",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({sessionPhone:sessionSelect.value,groupId:groupId.value,name:groupName.value})}); const d=await r.json(); alert(d.ok?"Group renamed":d.error); }
+async function renameProfile(){ const r=await fetch("/api/profile-rename",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({sessionPhone:sessionSelect.value,name:profileName.value})}); const d=await r.json(); alert(d.ok?"Profile name updated":d.error); }
 async function clearLogs(){ await fetch("/api/logs/clear",{method:"POST"}); refresh(); }
 (async function init(){ const savedPhone=localStorage.getItem("reqPhone")||""; if(savedPhone) gatePhone.value=savedPhone; const r=await fetch("/api/auth/status"); const d=await r.json(); if(d.authenticated && d.role==="ADMIN") unlockPanel("ADMIN"); else if(d.authenticated && d.role==="USER") unlockPanel("USER"); refresh(); setInterval(refresh,3000); })();
 </script>
@@ -1071,11 +1187,9 @@ process.on("unhandledRejection", (reason) => {
   addLog("error", `unhandledRejection: ${reason?.message || String(reason)}`);
 });
 
-// Auto-clean old uploads every 30 minutes
 cleanupStorage();
 setInterval(cleanupStorage, 30 * 60 * 1000);
 
-// Self-ping every 4 minutes (requires KEEP_ALIVE_URL or RENDER_EXTERNAL_URL)
 if (KEEP_ALIVE_URL) {
   setInterval(async () => {
     try {
