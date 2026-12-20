@@ -38,27 +38,27 @@ app.use(express.urlencoded({ extended: true }));
 app.use("/uploads", express.static(UPLOAD_DIR));
 app.use("/public", express.static(PUBLIC_DIR));
 
-// Fallback banner route so the gate/avatar always renders even before uploading the image file
+// Fallback banner route so the gate/avatar always renders cleanly without cropping
 app.get("/admin-banner.svg", (req, res) => {
   const localBanner = path.join(PUBLIC_DIR, "admin-banner.jpg");
   const localAvatar = path.join(PUBLIC_DIR, "admin-avatar.jpg");
   if (fs.existsSync(localBanner)) return res.sendFile(localBanner);
   if (fs.existsSync(localAvatar)) return res.sendFile(localAvatar);
 
-  res.type("image/svg+xml").send(`<svg xmlns="http://www.w3.org/2000/svg" width="800" height="420" viewBox="0 0 800 420">
+  res.type("image/svg+xml").send(`<svg xmlns="http://www.w3.org/2000/svg" width="900" height="520" viewBox="0 0 900 520">
     <defs>
-      <radialGradient id="g" cx="72%" cy="28%" r="65%">
+      <radialGradient id="g" cx="74%" cy="32%" r="68%">
         <stop offset="0%" stop-color="#ff9900"/>
-        <stop offset="45%" stop-color="#b91c1c"/>
+        <stop offset="48%" stop-color="#b91c1c"/>
         <stop offset="100%" stop-color="#0b080a"/>
       </radialGradient>
     </defs>
-    <rect width="800" height="420" fill="url(#g)"/>
-    <text x="36" y="76" fill="#fde68a" font-size="34" font-weight="900" font-family="sans-serif">BAJRANG FIGHTER</text>
-    <text x="36" y="195" fill="#fdba74" font-size="44" font-weight="900" font-family="sans-serif">AASHIQ ROMIYO</text>
-    <text x="36" y="340" fill="#fed7aa" font-size="34" font-weight="900" font-family="sans-serif">FIGHTER ON TABAHI</text>
-    <circle cx="635" cy="215" r="115" fill="#181010" stroke="#fb923c" stroke-width="6"/>
-    <text x="635" y="228" text-anchor="middle" fill="#fff" font-size="42" font-weight="900" font-family="sans-serif">AH</text>
+    <rect width="900" height="520" fill="url(#g)"/>
+    <circle cx="710" cy="245" r="128" fill="#181010" stroke="#fb923c" stroke-width="6"/>
+    <text x="710" y="264" text-anchor="middle" fill="#fff" font-size="56" font-weight="900" font-family="system-ui,sans-serif">AH</text>
+    <text x="48" y="105" fill="#fde68a" font-size="42" font-weight="900" font-family="system-ui,sans-serif">BAJRANG FIGHTER</text>
+    <text x="48" y="235" fill="#fdba74" font-size="54" font-weight="900" font-family="system-ui,sans-serif">AASHIQ ROMIYO</text>
+    <text x="48" y="365" fill="#fed7aa" font-size="40" font-weight="900" font-family="system-ui,sans-serif">FIGHTER ON TABAHI</text>
   </svg>`);
 });
 
@@ -745,7 +745,7 @@ body{margin:0;background:var(--bg-fire);color:#f3f4f6;font-family:system-ui,sans
 .gate{position:fixed;inset:0;z-index:999;overflow-y:auto;padding:16px;background:var(--bg-fire)}
 .gate-box{max-width:520px;margin:0 auto}
 .hero{position:relative;border-radius:18px;overflow:hidden;border:2px solid rgba(255,138,0,.55);box-shadow:0 14px 36px rgba(255,80,0,.28);margin-bottom:14px;background:#1a0d08}
-.hero img{width:100%;height:300px;object-fit:cover;object-position:center 20%;display:block}
+.hero img{width:100%;height:260px;object-fit:contain;object-position:center;display:block;background:#0b080a}
 .hero-overlay{position:absolute;inset:0;background:linear-gradient(180deg,rgba(0,0,0,.15) 0%,rgba(14,7,5,.88) 100%);display:flex;flex-direction:column;justify-content:flex-end;padding:14px}
 .card{background:rgba(20,14,15,.88);backdrop-filter:blur(8px);border:1px solid rgba(255,130,0,.32);border-radius:14px;padding:14px;margin-bottom:12px}
 .row{display:flex;justify-content:space-between;align-items:center;gap:8px}
