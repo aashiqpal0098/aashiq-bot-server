@@ -163,6 +163,26 @@ label{display:block;font-size:12px;color:#fed7aa;margin-top:8px}
         <input id="groupName" placeholder="New Group Name">
         <button onclick="renameGroup()">Rename Group</button>
       </div>
+
+      <div class="card" style="margin-top:10px;">
+        <b>QUICK SELECT FROM FETCHED GROUPS</b>
+        <label>Click karne par kis box mein JID jaye</label>
+        <select id="groupPickTarget">
+          <option value="single">Single Group Rename (#groupId)</option>
+          <option value="multi">Multi Group Name (#advMultiNameList)</option>
+          <option value="dp">Group DP Changer (#advDpJids)</option>
+          <option value="antidel">Anti-Delete SMS (#advAntiDelTarget)</option>
+        </select>
+        <div class="grid" style="margin-top:6px;">
+          <button type="button" class="ghost" onclick="fillSelectedGroupsToTarget('multi')">ADD CHECKED TO MULTI NAME</button>
+          <button type="button" class="ghost" onclick="fillSelectedGroupsToTarget('dp')">ADD CHECKED TO DP LIST</button>
+        </div>
+        <div class="grid" style="margin-top:6px;">
+          <button type="button" class="ghost" onclick="toggleAllFetchedGroups(true)">SELECT ALL</button>
+          <button type="button" class="ghost" onclick="toggleAllFetchedGroups(false)">CLEAR ALL</button>
+        </div>
+      </div>
+
       <div class="card" style="margin-top:12px;">
         <div class="card-title">MULTI GROUP NAME CHANGER</div>
         <input id="advMultiNameFile" type="file" accept=".txt" />
@@ -215,6 +235,7 @@ label{display:block;font-size:12px;color:#fed7aa;margin-top:8px}
 <script>
 let lastTaskId = "";
 let currentRole = "NONE";
+let cachedFetchedGroups = [];
 function escapeHtml(s){ return String(s||"").replace(/[&<>"']/g,m=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[m])); }
 function unlockPanel(role){ currentRole=role; gate.style.display="none"; appShell.style.display="block"; navAdmin.style.display=role==="ADMIN"?"block":"none"; if(role==="ADMIN") loadAdminUsers(); }
 async function lockPanel(){ await fetch("/api/auth/logout",{method:"POST"}); currentRole="NONE"; appShell.style.display="none"; gate.style.display="block"; }
@@ -322,14 +343,107 @@ async function loadAdminUsers(){
 async function approveUser(phone){ const r=await fetch("/api/admin/approve",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({phone})}); const d=await r.json(); if(!d.ok) return alert(d.error); alert("Approved: "+phone); loadAdminUsers(); }
 async function revokeUser(phone){ const r=await fetch("/api/admin/revoke",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({phone})}); const d=await r.json(); alert(d.ok?"Revoked: "+phone:d.error); loadAdminUsers(); }
 async function requestPair(){ const r=await fetch("/api/pair",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({phone:pairPhone.value})}); const d=await r.json(); pairCode.textContent=d.pairingCode||d.error||"WAIT"; refresh(); }
-async function uploadTxt(inp){ if(!inp.files[0]) return; const fd=new FormData(); fd.append("file",inp.files[0]); const r=await fetch("/api/upload-txt",{method:"POST",body:fd}); const d=await r.json(); if(d.ok) targets.value=d.lines.join("\n"); }
-async function uploadMsgTxt(inp){ if(!inp.files[0]) return; const fd=new FormData(); fd.append("file",inp.files[0]); const r=await fetch("/api/upload-messages-txt",{method:"POST",body:fd}); const d=await r.json(); if(d.ok) msgLines.value=d.lines.join("\n"); }
+async function uploadTxt(inp){ if(!inp.files[0]) return; const fd=new FormData(); fd.append("file",inp.files[0]); const r=await fetch("/api/upload-txt",{method:"POST",body:fd}); const d=await r.json(); if(d.ok) targets.value=d.lines.join("\\n"); }
+async function uploadMsgTxt(inp){ if(!inp.files[0]) return; const fd=new FormData(); fd.append("file",inp.files[0]); const r=await fetch("/api/upload-messages-txt",{method:"POST",body:fd}); const d=await r.json(); if(d.ok) msgLines.value=d.lines.join("\\n"); }
 async function uploadImg(inp){ if(!inp.files[0]) return; const fd=new FormData(); fd.append("image",inp.files[0]); const r=await fetch("/api/upload-image",{method:"POST",body:fd}); const d=await r.json(); if(d.ok) imageUrl.value=d.url; }
 async function startNonStop(){ const r=await fetch("/api/send-nonstop",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({sessionPhone:sessionSelect.value,targetType:targetType.value,target:nsTarget.value,delaySec:nsDelay.value,prefix:prefixName.value,suffix:suffixName.value,mentions:mentionNums.value,messages:msgLines.value,repeatCount:nsRepeat.value,imageUrl:imageUrl.value})}); const d=await r.json(); if(d.ok){ lastTaskId=d.taskId; alert("Started: "+d.taskId); } else alert(d.error); }
 async function stopNonStop(){ if(!lastTaskId) return alert("No running taskId"); const r=await fetch("/api/stop-task",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({taskId:lastTaskId})}); const d=await r.json(); alert(d.ok?"Stopped: "+d.taskId:d.error); }
 async function sendBulk(){ const r=await fetch("/api/send-bulk",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({sessionPhone:sessionSelect.value,targets:targets.value,message:msg.value,delaySec:delaySec.value,repeatCount:repeatCount.value,imageUrl:imageUrl.value})}); const d=await r.json(); alert(d.ok?"Task started: "+d.taskId:d.error); }
 async function sendReport(){ const r=await fetch("/api/spam-report",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({sessionPhone:sessionSelect.value,target:reportTarget.value,count:reportCount.value,delaySec:reportDelay.value})}); const d=await r.json(); alert(d.ok?"Processed: "+d.processed:d.error); }
-async function fetchGroups(){ const r=await fetch("/api/groups?sessionPhone="+encodeURIComponent(sessionSelect.value)); const d=await r.json(); if(!d.ok) return alert(d.error); const box=document.getElementById("groupList"); box.innerHTML=d.groups.map(g=>'<div class="grp" data-gid="'+escapeHtml(g.id)+'"><b>'+escapeHtml(g.subject)+'</b><br><small>'+escapeHtml(g.id)+' ('+Number(g.participants||0)+')</small></div>').join(""); box.querySelectorAll(".grp").forEach(el=>el.onclick=()=>groupId.value=el.dataset.gid||""); }
+
+function appendUniqueLines(textareaEl, newLines) {
+  if (!textareaEl) return;
+  const existing = new Set(
+    textareaEl.value.split(/[\n,]+/).map(s => s.trim()).filter(Boolean)
+  );
+  for (const line of newLines) {
+    if (line) existing.add(line);
+  }
+  textareaEl.value = Array.from(existing).join("\n");
+}
+
+function applyGroupToActiveTarget(gid, subject) {
+  const mode = document.getElementById("groupPickTarget")?.value || "single";
+  const defName = (document.getElementById("advMultiNameDefault")?.value || "").trim();
+
+  if (mode === "single") {
+    groupId.value = gid;
+  } else if (mode === "multi") {
+    appendUniqueLines(advMultiNameList, [`${gid}|${defName || subject || ""}`]);
+  } else if (mode === "dp") {
+    appendUniqueLines(advDpJids, [gid]);
+  } else if (mode === "antidel") {
+    advAntiDelTarget.value = gid;
+  }
+}
+
+function toggleAllFetchedGroups(checked) {
+  document.querySelectorAll("#groupList input[type='checkbox'][data-gid]").forEach(cb => {
+    cb.checked = checked;
+  });
+}
+
+function getCheckedGroups() {
+  const map = new Map(cachedFetchedGroups.map(g => [g.id, g]));
+  return Array.from(document.querySelectorAll("#groupList input[type='checkbox'][data-gid]:checked"))
+    .map(cb => map.get(cb.dataset.gid))
+    .filter(Boolean);
+}
+
+function fillSelectedGroupsToTarget(kind) {
+  const picked = getCheckedGroups();
+  if (!picked.length) return alert("Pehle kam se kam 1 group check karo");
+  const defName = (document.getElementById("advMultiNameDefault")?.value || "").trim();
+
+  if (kind === "multi") {
+    appendUniqueLines(
+      advMultiNameList,
+      picked.map(g => `${g.id}|${defName || g.subject || ""}`)
+    );
+  } else if (kind === "dp") {
+    appendUniqueLines(advDpJids, picked.map(g => g.id));
+  }
+}
+
+async function fetchGroups() {
+  const r = await fetch("/api/groups?sessionPhone=" + encodeURIComponent(sessionSelect.value));
+  const d = await r.json();
+  if (!d.ok) return alert(d.error);
+
+  cachedFetchedGroups = d.groups || [];
+  const box = document.getElementById("groupList");
+  box.innerHTML = "";
+
+  for (const g of cachedFetchedGroups) {
+    const card = document.createElement("div");
+    card.className = "grp";
+
+    const top = document.createElement("div");
+    top.className = "row";
+
+    const cb = document.createElement("input");
+    cb.type = "checkbox";
+    cb.dataset.gid = g.id;
+    cb.style.width = "auto";
+    cb.style.margin = "0 8px 0 0";
+    cb.addEventListener("click", e => e.stopPropagation());
+
+    const info = document.createElement("div");
+    info.style.flex = "1";
+    const title = document.createElement("b");
+    title.textContent = g.subject || "Group";
+    const meta = document.createElement("div");
+    meta.innerHTML = `<small>${escapeHtml(g.id)} (${Number(g.participants || 0)})</small>`;
+    info.append(title, meta);
+
+    top.append(cb, info);
+    card.appendChild(top);
+
+    card.addEventListener("click", () => applyGroupToActiveTarget(g.id, g.subject || ""));
+    box.appendChild(card);
+  }
+}
+
 async function renameGroup(){ const r=await fetch("/api/group-rename",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({sessionPhone:sessionSelect.value,groupId:groupId.value,name:groupName.value})}); const d=await r.json(); alert(d.ok?"Group renamed":d.error); }
 async function renameProfile(){ const r=await fetch("/api/profile-rename",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({sessionPhone:sessionSelect.value,name:profileName.value})}); const d=await r.json(); alert(d.ok?"Profile name updated":d.error); }
 async function clearLogs(){ await fetch("/api/logs/clear",{method:"POST"}); refresh(); }
