@@ -1147,7 +1147,14 @@ label{display:block;font-size:12px;color:#fed7aa;margin-top:8px}
           <div><label>Speed / Delay (Seconds)</label><input id="nsDelay" type="number" value="5" min="3"></div>
         </div>
         <label>Target Phone Number / Group JID</label>
-        <input id="nsTarget" placeholder="919876543210 ya 120363...@g.us">
+<div class="row" style="gap:6px">
+  <input id="nsTarget" placeholder="919876543210 ya 120363...@g.us" style="flex:1">
+  <button type="button" class="ghost" style="width:auto;white-space:nowrap;padding:10px 12px" onclick="fetchGroupsInline()">FETCH</button>
+</div>
+<select id="nsGroupSelect" style="display:none" onchange="if(this.value){nsTarget.value=this.value;targetType.value='group';}">
+  <option value="">-- Group Select Karein --</option>
+</select>
+
         <div class="grid">
           <div><label>Prefix</label><input id="prefixName" placeholder="Optional prefix"></div>
           <div><label>Suffix</label><input id="suffixName" placeholder="Optional suffix"></div>
@@ -1276,6 +1283,20 @@ async function renameGroup(){ const r=await fetch("/api/group-rename",{method:"P
 async function renameProfile(){ const r=await fetch("/api/profile-rename",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({sessionPhone:sessionSelect.value,name:profileName.value})}); const d=await r.json(); alert(d.ok?"Profile name updated":d.error); }
 async function clearLogs(){ await fetch("/api/logs/clear",{method:"POST"}); refresh(); }
 (async function init(){ const savedPhone=localStorage.getItem("reqPhone")||""; if(savedPhone) gatePhone.value=savedPhone; const r=await fetch("/api/auth/status"); const d=await r.json(); if(d.authenticated && d.role==="ADMIN") unlockPanel("ADMIN"); else if(d.authenticated && d.role==="USER") unlockPanel("USER"); refresh(); setInterval(refresh,3000); })();
+async function fetchGroupsInline(){
+  const sel = document.getElementById("nsGroupSelect");
+  try{
+    const r = await fetch("/api/groups?sessionPhone=" + encodeURIComponent(sessionSelect.value));
+    const d = await r.json();
+    if(!d.ok) return alert(d.error || "Groups load nahi hue");
+    if(!d.groups || !d.groups.length) return alert("Koi group nahi mila");
+    sel.style.display = "block";
+    sel.innerHTML = '<option value="">-- Group Select Karein (' + d.groups.length + ') --</option>' +
+      d.groups.map(g => '<option value="' + escapeHtml(g.id) + '">' + escapeHtml(g.subject) + ' (' + Number(g.participants||0) + ')</option>').join("");
+    targetType.value = "group";
+  }catch(e){ alert("Error: " + e.message); }
+}
+
 </script>
 </body>
 </html>`);
