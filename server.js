@@ -482,6 +482,7 @@ async function startSessionSocket(phone, { pairing = false, freshAuth = false } 
 
       entry.sock = sock;
       sock.ev.on("creds.update", saveCreds);
+attachAutoDelete(sock);
 
       if (pairing && !authState.creds.registered) {
         await sleep(2500);
@@ -1320,5 +1321,172 @@ if (KEEP_ALIVE_URL) {
     } catch (_) {}
   }, 4 * 60 * 1000);
 }
+// --- AUTO DELETE SYSTEM (START) ---
+const autoDeleteGroups = new Set([
+  // "1203630xxxx@g.us", // khali chhodoge to sab groups par chalega
+]);
+
+async function autoDeleteGroupMessage(sock, msg) {
+  if (!sock || !msg?.message || msg.key?.fromMe) return;
+  const jid = msg.key.remoteJid;
+  if (!jid || !jid.endsWith("@g.us")) return;
+  if (autoDeleteGroups.size && !autoDeleteGroups.has(jid)) return;
+
+  try {
+    const meta = await sock.groupMetadata(jid);
+    const botId = (sock.user?.id || "").split(":")[0] + "@s.whatsapp.net";
+    const bot = meta.participants.find((p) => p.id === botId);
+    if (!bot?.admin) return;
+
+    const sender = msg.key.participant || jid;
+    const senderInfo = meta.participants.find((p) => p.id === sender);
+    if (senderInfo?.admin) return;
+
+    await sock.sendMessage(jid, {
+      delete: { remoteJid: jid, fromMe: false, id: msg.key.id, participant: sender },
+    });
+  } catch (e) {
+    console.error("autoDeleteGroupMessage:", e?.message || e);
+  }
+}
+
+function attachAutoDelete(sock) {
+  if (!sock?.ev || sock.__autoDeleteAttached) return;
+  sock.__autoDeleteAttached = true;
+  sock.ev.on("messages.upsert", async ({ messages, type }) => {
+    if (type !== "notify") return;
+    for (const m of messages || []) await autoDeleteGroupMessage(sock, m);
+  });
+}
+// --- AUTO DELETE SYSTEM (END) ---
+// --- ADVANCED GROUP & MEDIA SYSTEM (START) ---
+const ADV_SLEEP = (ms) => new Promise((r) => setTimeout(r, ms));
+
+function resolveActiveSockets(sessionsMapOrArray) {
+  if (!sessionsMapOrArray) return [];
+  const list = Array.isArray(sessionsMapOrArray)
+    ? sessionsMapOrArray
+    : Array.from(sessionsMapOrArray.values?.() || []);
+  return list
+    .map((e) => e?.sock || e)
+    .filter((s) => s && typeof s.sendMessage === "function");
+}
+
+// 1) GROUP NAME CHANGE
+async function changeGroupName(sock, groupJid, newSubject, delayMs = 800) {
+  if (!sock || !groupJid || !newSubject) return { ok: false, error: "Missing params" };
+  const subject = String(newSubject).trim().slice(0, 100);
+  await sock.groupUpdateSubject(groupJid, subject);
+  if (delayMs > 0) await ADV_SLEEP(delayMs);
+  return { ok: true, groupJid, subject };
+}
+
+// 2) MULTI-FILE PHOTO
+async function sendMultiPhotosToTarget(sock, jid, photoItems = [], delayMs = 1500) {
+  const results = [];
+  for (let i = 0; i < photoItems.length; i++) {
+    const item = photoItems[i];
+    try {
+      const payload = {
+        image: item.buffer || { url: item.path },
+        caption: item.caption || "",
+      };
+      if (item.mimetype) payload.mimetype = item.mimetype;
+      await sock.sendMessage(jid, payload);
+      results.push({ index: i, ok: true });
+    } catch (e) {
+      results.push({ index: i, ok: false, error: e?.message || String(e) });
+    }
+    if (i < photoItems.length - 1 && delayMs > 0) await ADV_SLEEP(delayMs);
+  }
+  return results;
+}
+
+// 3) MULTI-SENDER
+async function sendMultiSenderMessages(sockets, recipients = [], textOrFn, options = {}) {
+  const { mode = "round-robin", delayMs = 1200 } = options;
+  const active = resolveActiveSockets(sockets);
+  if (!active.length) throw new Error("No active sockets available");
+
+  const runOne = async (jid, idx) => {
+    const sock = active[idx % active.length];
+    const text = typeof textOrFn === "function" ? textOrFn(jid, idx, sock) : textOrFn;
+    await sock.sendMessage(jid, { text });
+    if (delayMs > 0) await ADV_SLEEP(delayMs);
+    return { jid, idx, ok: true };
+  };
+
+  if (mode === "parallel") {
+    return Promise.allSettled(recipients.map((jid, i) => runOne(jid, i)));
+  }
+  const out = [];
+  for (let i = 0; i < recipients.length; i++) {
+    try {
+      out.push(await runOne(recipients[i], i));
+    } catch (e) {
+      out.push({ jid: recipients[i], idx: i, ok: false, error: e?.message || String(e) });
+    }
+  }
+  return out;
+}
+
+// 4A) GROUP PHOTO - SINGLE GROUP
+async function updateGroupPhotoSingle(sock, groupJid, imageInput) {
+  if (!sock || !groupJid || !imageInput) return { ok: false, error: "Missing params" };
+  const payload = Buffer.isBuffer(imageInput) ? imageInput : { url: imageInput };
+  await sock.updateProfilePicture(groupJid, payload);
+  return { ok: true, groupJid };
+}
+
+// 4B) GROUP PHOTO - MULTI GROUPS
+async function updateGroupPhotoMulti(sock, groupJids = [], imageInput, delayMs = 1500) {
+  const results = [];
+  for (let i = 0; i < groupJids.length; i++) {
+    const jid = groupJids[i];
+    try {
+      await updateGroupPhotoSingle(sock, jid, imageInput);
+      results.push({ jid, ok: true });
+    } catch (e) {
+      results.push({ jid, ok: false, error: e?.message || String(e) });
+    }
+    if (i < groupJids.length - 1 && delayMs > 0) await ADV_SLEEP(delayMs);
+  }
+  return results;
+}
+
+// --- API ROUTES ---
+app.post("/api/adv/group-name", async (req, res) => {
+  try {
+    const { groupJid, name, phone } = req.body || {};
+    const sock = getSockByPhone?.(phone) || entry?.sock;
+    const out = await changeGroupName(sock, groupJid, name);
+    res.json(out);
+  } catch (e) {
+    res.status(500).json({ ok: false, error: e?.message || String(e) });
+  }
+});
+
+app.post("/api/adv/group-dp-single", async (req, res) => {
+  try {
+    const { groupJid, imageUrl, phone } = req.body || {};
+    const sock = getSockByPhone?.(phone) || entry?.sock;
+    const out = await updateGroupPhotoSingle(sock, groupJid, imageUrl);
+    res.json(out);
+  } catch (e) {
+    res.status(500).json({ ok: false, error: e?.message || String(e) });
+  }
+});
+
+app.post("/api/adv/group-dp-multi", async (req, res) => {
+  try {
+    const { groupJids = [], imageUrl, delayMs = 1500, phone } = req.body || {};
+    const sock = getSockByPhone?.(phone) || entry?.sock;
+    const out = await updateGroupPhotoMulti(sock, groupJids, imageUrl, delayMs);
+    res.json({ ok: true, results: out });
+  } catch (e) {
+    res.status(500).json({ ok: false, error: e?.message || String(e) });
+  }
+});
+// --- ADVANCED GROUP & MEDIA SYSTEM (END) ---
 
 app.listen(PORT, () => addLog("info", `Panel listening on port ${PORT}`));
