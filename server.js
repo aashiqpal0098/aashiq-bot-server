@@ -1362,18 +1362,22 @@ function attachAutoDelete(sock) {
 // --- ADVANCED GROUP & MEDIA SYSTEM (START) ---
 const ADV_SLEEP = (ms) => new Promise((r) => setTimeout(r, ms));
 function getAdvSock(phone) {
-  if (typeof getSockByPhone === "function") {
-    const s = getSockByPhone(phone);
-    if (s) return s;
+  const clean = String(phone || "").replace(/\D/g, "");
+  if (typeof pickSession === "function") {
+    const s = pickSession(clean);
+    if (s?.sock && s.status === "CONNECTED") return s.sock;
   }
   if (typeof sessions !== "undefined" && sessions?.get) {
-    if (phone && sessions.get(phone)?.sock) return sessions.get(phone).sock;
+    if (clean && sessions.get(clean)?.sock && sessions.get(clean)?.status === "CONNECTED") {
+      return sessions.get(clean).sock;
+    }
     for (const v of sessions.values()) {
-      if (v?.sock) return v.sock;
+      if (v?.sock && v?.status === "CONNECTED") return v.sock;
     }
   }
   return null;
 }
+
 
 function resolveActiveSockets(sessionsMapOrArray) {
   if (!sessionsMapOrArray) return [];
@@ -1446,7 +1450,7 @@ async function sendMultiSenderMessages(sockets, recipients = [], textOrFn, optio
 // 4A) GROUP PHOTO - SINGLE GROUP
 async function updateGroupPhotoSingle(sock, groupJid, imageInput) {
   if (!sock || !groupJid || !imageInput) return { ok: false, error: "Missing params" };
-  const payload = Buffer.isBuffer(imageInput) ? imageInput : { url: imageInput };
+  const payload = Buffer.isBuffer(imageInput) ? imageInput : (typeof imageInput === "string" && imageInput.startsWith("/uploads/") ? fs.readFileSync(path.join(UPLOAD_DIR, path.basename(imageInput))) : { url: imageInput });
   await sock.updateProfilePicture(groupJid, payload);
   return { ok: true, groupJid };
 }
