@@ -1437,7 +1437,6 @@ document.getElementById("btnAdvAntiDelSave")?.addEventListener("click", async ()
     alert(text);
   } catch (e) {
     alert("Error: " + (e?.message || e));
-  }
 });
 
 document.getElementById("btnAdvAntiDelSave")?.addEventListener("click", async () => {
@@ -1464,6 +1463,7 @@ document.getElementById("btnAdvAntiDelSave")?.addEventListener("click", async ()
 process.on("uncaughtException", (err) => {
   addLog("error", `uncaughtException: ${err.message}`);
 });
+
 process.on("unhandledRejection", (reason) => {
   addLog("error", `unhandledRejection: ${reason?.message || String(reason)}`);
 });
