@@ -294,7 +294,7 @@ async function startSocket(pairingPhone = null) {
         auth: authState,
         logger: pino({ level: "silent" }),
         printQRInTerminal: false,
-        browser: ["Ubuntu", "Chrome", "20.0.0"]
+        browser: ["Mac OS", "Chrome", "124.0.0"]
       });
 
       state.sock = sock;
@@ -486,52 +486,65 @@ app.post("/api/pair", async (req, res) => {
     return res.status(400).json({ ok: false, error: "Valid phone number required" });
   }
 
+  if (state.starting) {
+    return res.json({ ok: true, pairingCode: state.pairingCode, status: "CONNECTING" });
+  }
+
+  state.starting = true;
   state.pairingCode = null;
   state.pairingMode = true;
   state.status = "CONNECTING";
 
-  await enqueueSocket(async () => {
-    closeExistingSocket();
-    fs.rmSync(AUTH_DIR, { recursive: true, force: true });
-    fs.mkdirSync(AUTH_DIR, { recursive: true });
+  try {
+    await enqueueSocket(async () => {
+      closeExistingSocket();
+      fs.rmSync(AUTH_DIR, { recursive: true, force: true });
+      fs.mkdirSync(AUTH_DIR, { recursive: true });
 
-    const { state: authState, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
-    const { version } = await fetchLatestBaileysVersion();
+      const { state: authState, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
+      const { version } = await fetchLatestBaileysVersion();
 
-    const sock = makeWASocket({
-      version,
-      auth: authState,
-      logger: pino({ level: "silent" }),
-      printQRInTerminal: false,
-      browser: ["Ubuntu", "Chrome", "20.0.0"]
+      const sock = makeWASocket({
+        version,
+        auth: authState,
+        logger: pino({ level: "silent" }),
+        printQRInTerminal: false,
+        browser: ["Mac OS", "Chrome", "124.0.0"]
+      });
+
+      state.sock = sock;
+      sock.ev.on("creds.update", saveCreds);
+
+      sock.ev.on("connection.update", async (update) => {
+        if (state.sock !== sock) return;
+        const { connection, lastDisconnect } = update;
+        if (connection === "open") {
+          state.status = "CONNECTED";
+          state.pairingCode = null;
+          state.pairingMode = false;
+          state.phone = sock.user?.id?.split(":")[0] || null;
+          addLog("info", `WhatsApp connected: ${state.phone || "OK"}`);
+        } else if (connection === "close") {
+          state.status = "DISCONNECTED";
+          const code = lastDisconnect?.error?.output?.statusCode;
+          addLog("warn", `Connection closed (code: ${code || "unknown"})`);
+        }
+      });
+
+      await sleep(2500);
+      const code = await sock.requestPairingCode(phone);
+      state.pairingCode = String(code || "").trim();
+      addLog("info", `Pairing code generated for ${phone}: ${state.pairingCode}`);
     });
 
-    state.sock = sock;
-    sock.ev.on("creds.update", saveCreds);
-
-    sock.ev.on("connection.update", async (update) => {
-      if (state.sock !== sock) return;
-      const { connection, lastDisconnect } = update;
-      if (connection === "open") {
-        state.status = "CONNECTED";
-        state.pairingCode = null;
-        state.pairingMode = false;
-        state.phone = sock.user?.id?.split(":")[0] || null;
-        addLog("info", `WhatsApp connected: ${state.phone || "OK"}`);
-      } else if (connection === "close") {
-        state.status = "DISCONNECTED";
-        const code = lastDisconnect?.error?.output?.statusCode;
-        addLog("warn", `Connection closed (code: ${code || "unknown"})`);
-      }
-    });
-
-    await sleep(2500);
-    const code = await sock.requestPairingCode(phone);
-    state.pairingCode = String(code || "").trim();
-    addLog("info", `Pairing code generated for ${phone}: ${state.pairingCode}`);
-  });
-
-  res.json({ ok: true, pairingCode: state.pairingCode, status: state.status });
+    res.json({ ok: true, pairingCode: state.pairingCode, status: state.status });
+  } catch (err) {
+    state.status = "ERROR";
+    addLog("error", `Pairing error: ${err.message}`);
+    res.status(500).json({ ok: false, error: err.message });
+  } finally {
+    state.starting = false;
+  }
 });
 
 app.post("/api/upload-txt", upload.single("file"), (req, res) => {
