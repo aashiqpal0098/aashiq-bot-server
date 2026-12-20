@@ -175,10 +175,18 @@ const state = {
   phone: null,
   pairingCode: null,
   starting: false,
+  pairingMode: false,
   stats: { sent: 0, images: 0, failed: 0, reports: 0 },
   tasks: [],
   logs: []
 };
+
+let socketQueue = Promise.resolve();
+
+function enqueueSocket(fn) {
+  socketQueue = socketQueue.then(fn, fn);
+  return socketQueue;
+}
 
 function addLog(level, message) {
   state.logs.unshift({
@@ -269,64 +277,68 @@ app.use("/api", (req, res, next) => {
 
 async function startSocket(pairingPhone = null) {
   if (state.starting && !pairingPhone) return;
-  state.starting = true;
 
-  try {
-    closeExistingSocket();
+  return enqueueSocket(async () => {
+    state.starting = true;
+    try {
+      closeExistingSocket();
 
-    const { state: authState, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
-    const { version } = await fetchLatestBaileysVersion();
+      const { state: authState, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
+      const { version } = await fetchLatestBaileysVersion();
 
-    state.status = "CONNECTING";
-    addLog("info", `Starting Baileys v${version.join(".")}...`);
+      state.status = "CONNECTING";
+      addLog("info", `Starting Baileys v${version.join(".")}...`);
 
-    const sock = makeWASocket({
-      version,
-      auth: authState,
-      logger: pino({ level: "silent" }),
-      printQRInTerminal: false,
-      browser: ["AASHIQ HATELA", "Chrome", "120.0.0"]
-    });
+      const sock = makeWASocket({
+        version,
+        auth: authState,
+        logger: pino({ level: "silent" }),
+        printQRInTerminal: false,
+        browser: ["Ubuntu", "Chrome", "20.0.0"]
+      });
 
-    state.sock = sock;
-    sock.ev.on("creds.update", saveCreds);
+      state.sock = sock;
+      sock.ev.on("creds.update", saveCreds);
 
-    if (pairingPhone && !authState.creds.registered) {
-      const digits = String(pairingPhone).replace(/\D/g, "");
-      await sleep(2500);
-      const code = await sock.requestPairingCode(digits);
-      state.pairingCode = code;
-      addLog("info", `Pairing code generated for ${digits}: ${code}`);
-    }
-
-    sock.ev.on("connection.update", async (update) => {
-      if (state.sock !== sock) return;
-      const { connection, lastDisconnect } = update;
-      if (connection === "open") {
-        state.status = "CONNECTED";
-        state.pairingCode = null;
-        state.phone = sock.user?.id?.split(":")[0] || null;
-        addLog("info", `WhatsApp connected: ${state.phone || "OK"}`);
-      } else if (connection === "close") {
-        state.status = "DISCONNECTED";
-        const code = lastDisconnect?.error?.output?.statusCode;
-        addLog("warn", `Connection closed (code: ${code || "unknown"})`);
-        if (code !== DisconnectReason.loggedOut) {
-          setTimeout(() => startSocket(), 4000);
-        } else {
-          fs.rmSync(AUTH_DIR, { recursive: true, force: true });
-          fs.mkdirSync(AUTH_DIR, { recursive: true });
-          state.phone = null;
-          addLog("warn", "Logged out. Auth folder cleared for fresh pairing.");
-        }
+      if (pairingPhone && !authState.creds.registered) {
+        const digits = String(pairingPhone).replace(/\D/g, "");
+        await sleep(2500);
+        const code = await sock.requestPairingCode(digits);
+        state.pairingCode = String(code || "").trim();
+        addLog("info", `Pairing code generated for ${digits}: ${state.pairingCode}`);
       }
-    });
-  } catch (err) {
-    state.status = "ERROR";
-    addLog("error", `Socket error: ${err.message}`);
-  } finally {
-    state.starting = false;
-  }
+
+      sock.ev.on("connection.update", async (update) => {
+        if (state.sock !== sock) return;
+        const { connection, lastDisconnect } = update;
+        if (connection === "open") {
+          state.status = "CONNECTED";
+          state.pairingCode = null;
+          state.pairingMode = false;
+          state.phone = sock.user?.id?.split(":")[0] || null;
+          addLog("info", `WhatsApp connected: ${state.phone || "OK"}`);
+        } else if (connection === "close") {
+          state.status = "DISCONNECTED";
+          const code = lastDisconnect?.error?.output?.statusCode;
+          addLog("warn", `Connection closed (code: ${code || "unknown"})`);
+          if (state.pairingMode) return;
+          if (code !== DisconnectReason.loggedOut) {
+            setTimeout(() => startSocket(), 4000);
+          } else {
+            fs.rmSync(AUTH_DIR, { recursive: true, force: true });
+            fs.mkdirSync(AUTH_DIR, { recursive: true });
+            state.phone = null;
+            addLog("warn", "Logged out. Auth folder cleared for fresh pairing.");
+          }
+        }
+      });
+    } catch (err) {
+      state.status = "ERROR";
+      addLog("error", `Socket error: ${err.message}`);
+    } finally {
+      state.starting = false;
+    }
+  });
 }
 
 startSocket();
@@ -473,11 +485,52 @@ app.post("/api/pair", async (req, res) => {
   if (!phone || phone.length < 8) {
     return res.status(400).json({ ok: false, error: "Valid phone number required" });
   }
+
   state.pairingCode = null;
-  await startSocket(phone);
-  for (let i = 0; i < 15 && !state.pairingCode; i++) {
-    await sleep(500);
-  }
+  state.pairingMode = true;
+  state.status = "CONNECTING";
+
+  await enqueueSocket(async () => {
+    closeExistingSocket();
+    fs.rmSync(AUTH_DIR, { recursive: true, force: true });
+    fs.mkdirSync(AUTH_DIR, { recursive: true });
+
+    const { state: authState, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
+    const { version } = await fetchLatestBaileysVersion();
+
+    const sock = makeWASocket({
+      version,
+      auth: authState,
+      logger: pino({ level: "silent" }),
+      printQRInTerminal: false,
+      browser: ["Ubuntu", "Chrome", "20.0.0"]
+    });
+
+    state.sock = sock;
+    sock.ev.on("creds.update", saveCreds);
+
+    sock.ev.on("connection.update", async (update) => {
+      if (state.sock !== sock) return;
+      const { connection, lastDisconnect } = update;
+      if (connection === "open") {
+        state.status = "CONNECTED";
+        state.pairingCode = null;
+        state.pairingMode = false;
+        state.phone = sock.user?.id?.split(":")[0] || null;
+        addLog("info", `WhatsApp connected: ${state.phone || "OK"}`);
+      } else if (connection === "close") {
+        state.status = "DISCONNECTED";
+        const code = lastDisconnect?.error?.output?.statusCode;
+        addLog("warn", `Connection closed (code: ${code || "unknown"})`);
+      }
+    });
+
+    await sleep(2500);
+    const code = await sock.requestPairingCode(phone);
+    state.pairingCode = String(code || "").trim();
+    addLog("info", `Pairing code generated for ${phone}: ${state.pairingCode}`);
+  });
+
   res.json({ ok: true, pairingCode: state.pairingCode, status: state.status });
 });
 
