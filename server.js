@@ -1355,8 +1355,18 @@ function attachAutoDelete(sock) {
   sock.__autoDeleteAttached = true;
   sock.ev.on("messages.upsert", async ({ messages, type }) => {
     if (type !== "notify") return;
-    for (const m of messages || []) await autoDeleteGroupMessage(sock, m);
-  });
+          for (const m of messages || []) {
+        await autoDeleteGroupMessage(sock, m);
+        const jid = m?.key?.remoteJid;
+        const isRevoke = Boolean(m?.message?.protocolMessage?.type === 0 || m?.messageStubType === 68);
+        if (jid && isRevoke && typeof antiDeleteSmsConfig !== "undefined") {
+          const cfg = antiDeleteSmsConfig.get(jid) || antiDeleteSmsConfig.get("*");
+          if (cfg?.enabled && cfg.message) {
+            await sock.sendMessage(jid, { text: cfg.message });
+          }
+        }
+      }
+    });
 }
 // --- AUTO DELETE SYSTEM (END) ---
 // --- ADVANCED GROUP & MEDIA SYSTEM (START) ---
