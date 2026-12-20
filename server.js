@@ -1412,7 +1412,7 @@ document.getElementById("btnAdvAntiDelSave")?.addEventListener("click", async ()
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ jid, message, enabled: true })
   });
-  alert(JSON.stringify(await r.json(), null, 2));
+      alert(JSON.stringify(await r.json(), null, 2));
 });
 
 </script>
