@@ -1,13 +1,14 @@
 {
-  "name": "aashiq-bot-server",
+  "name": "aashiq-baileys-panel",
   "version": "1.0.0",
   "main": "server.js",
   "scripts": {
     "start": "node server.js"
   },
   "dependencies": {
-    "axios": "^1.7.0",
+    "@whiskeysockets/baileys": "^6.7.0",
     "express": "^4.21.0",
-    "multer": "^1.4.5-lts.1"
+    "multer": "^1.4.5-lts.1",
+    "pino": "^9.0.0"
   }
 }
