@@ -23,6 +23,11 @@ const SESSION_SIGN_KEY = (
   ADMIN_SECRET ||
   crypto.createHash("sha256").update(`${ADMIN_USER}:${ADMIN_PASS}:AASHIQ_HATELA`).digest("hex")
 ).trim();
+const KEEP_ALIVE_URL = (
+  process.env.KEEP_ALIVE_URL ||
+  process.env.RENDER_EXTERNAL_URL ||
+  ""
+).trim();
 
 const AUTH_DIR = path.join(__dirname, "auth_session");
 const UPLOAD_DIR = path.join(__dirname, "uploads");
@@ -37,6 +42,16 @@ app.use(express.json({ limit: "25mb" }));
 app.use(express.urlencoded({ extended: true }));
 app.use("/uploads", express.static(UPLOAD_DIR));
 app.use("/public", express.static(PUBLIC_DIR));
+
+// Health endpoint for external monitors (e.g., UptimeRobot) & self-ping
+app.get("/health", (req, res) => {
+  res.json({
+    ok: true,
+    status: state?.status || "BOOTING",
+    uptimeSec: Math.floor(process.uptime()),
+    ramMb: Number((process.memoryUsage().rss / 1024 / 1024).toFixed(1))
+  });
+});
 
 // Fallback banner route so the gate/avatar always renders cleanly without cropping
 app.get("/admin-banner.svg", (req, res) => {
@@ -68,7 +83,10 @@ app.get("/admin-banner.svg", (req, res) => {
   </svg>`);
 });
 
-const upload = multer({ dest: UPLOAD_DIR });
+const upload = multer({
+  dest: UPLOAD_DIR,
+  limits: { fileSize: 15 * 1024 * 1024 }
+});
 const activeTasks = new Map();
 
 function loadApprovals() {
@@ -195,7 +213,30 @@ function addLog(level, message) {
     level,
     message
   });
-  if (state.logs.length > 250) state.logs.length = 250;
+  if (state.logs.length > 200) state.logs.length = 200;
+}
+
+function cleanupStorage() {
+  try {
+    const now = Date.now();
+    const maxAgeMs = 24 * 60 * 60 * 1000;
+    const files = fs.readdirSync(UPLOAD_DIR);
+    let removed = 0;
+
+    for (const file of files) {
+      const full = path.join(UPLOAD_DIR, file);
+      const stat = fs.statSync(full);
+      if (stat.isFile() && now - stat.mtimeMs > maxAgeMs) {
+        fs.unlinkSync(full);
+        removed += 1;
+      }
+    }
+
+    if (state.tasks.length > 30) state.tasks.length = 30;
+    if (removed > 0) addLog("info", `Auto-cleaned ${removed} old upload(s).`);
+  } catch (err) {
+    addLog("warn", `Cleanup skipped: ${err.message}`);
+  }
 }
 
 function normalizeJid(input) {
@@ -321,6 +362,12 @@ async function startSocket(pairingPhone = null) {
           state.status = "DISCONNECTED";
           const code = lastDisconnect?.error?.output?.statusCode;
           addLog("warn", `Connection closed (code: ${code || "unknown"})`);
+          if (code === 515 || code === DisconnectReason.restartRequired) {
+            state.pairingMode = false;
+            addLog("info", "Restarting socket for 515 handshake...");
+            setTimeout(() => startSocket(), 1500);
+            return;
+          }
           if (state.pairingMode) return;
           if (code !== DisconnectReason.loggedOut) {
             setTimeout(() => startSocket(), 4000);
@@ -528,6 +575,11 @@ app.post("/api/pair", async (req, res) => {
           state.status = "DISCONNECTED";
           const code = lastDisconnect?.error?.output?.statusCode;
           addLog("warn", `Connection closed (code: ${code || "unknown"})`);
+          if (code === 515 || code === DisconnectReason.restartRequired) {
+            state.pairingMode = false;
+            addLog("info", "Restarting socket for 515 handshake...");
+            setTimeout(() => startSocket(), 1500);
+          }
         }
       });
 
@@ -839,21 +891,15 @@ label{display:block;font-size:12px;color:#fed7aa;margin-top:8px}
 </style>
 </head>
 <body>
-  <!-- OUTER APPROVAL / ADMIN LOCK GATE -->
   <div id="gate" class="gate">
     <div class="gate-box">
       <div class="hero">
-        <img
-          src="/public/admin-banner.jpg"
-          alt="AASHIQ HATELA"
-          onerror="this.onerror=null;this.src='/admin-banner.svg';"
-        >
+        <img src="/public/admin-banner.jpg" alt="AASHIQ HATELA" onerror="this.onerror=null;this.src='/admin-banner.svg';">
         <div class="hero-overlay">
           <div style="font-size:11px;letter-spacing:1.5px;color:#fdba74;font-weight:700">LOCKED GATE • APPROVAL REQUIRED</div>
           <div style="font-size:20px;font-weight:900">🚩💥AASHIQ HATELA💥🚩</div>
         </div>
       </div>
-
       <div class="card">
         <b>USER ACCESS (SIRF APPROVE SE CHALEGA)</b>
         <input id="gateName" placeholder="Aapka naam">
@@ -862,7 +908,6 @@ label{display:block;font-size:12px;color:#fed7aa;margin-top:8px}
         <button class="success" onclick="gateCheckAndEnter()">CHECK APPROVAL & ENTER</button>
         <div id="gateMsg" style="font-size:12px;color:#fed7aa;margin-top:8px"></div>
       </div>
-
       <div class="card">
         <b>ADMIN LOGIN</b>
         <input id="gateAdminUser" placeholder="Admin ID">
@@ -872,7 +917,6 @@ label{display:block;font-size:12px;color:#fed7aa;margin-top:8px}
     </div>
   </div>
 
-  <!-- MAIN PANEL (HIDDEN UNTIL APPROVED OR ADMIN LOGIN) -->
   <div id="appShell" style="display:none">
     <div class="card row">
       <div><b>🚩💥AASHIQ HATELA💥🚩</b><div id="phone" style="font-size:12px;color:#fed7aa">No session</div></div>
@@ -913,35 +957,20 @@ label{display:block;font-size:12px;color:#fed7aa;margin-top:8px}
         <label>Active WhatsApp Session</label>
         <select id="sessionSelect"><option value="current">Current Session</option></select>
         <div class="grid">
-          <div>
-            <label>Target Type</label>
-            <select id="targetType">
-              <option value="single">Single Number</option>
-              <option value="group">Group JID (@g.us)</option>
-            </select>
-          </div>
-          <div>
-            <label>Speed / Delay (Seconds)</label>
-            <input id="nsDelay" type="number" value="5" min="1">
-          </div>
+          <div><label>Target Type</label><select id="targetType"><option value="single">Single Number</option><option value="group">Group JID (@g.us)</option></select></div>
+          <div><label>Speed / Delay (Seconds)</label><input id="nsDelay" type="number" value="5" min="1"></div>
         </div>
         <label>Target Phone Number / Group JID</label>
         <input id="nsTarget" placeholder="919876543210 ya 120363...@g.us">
         <div class="grid">
-          <div>
-            <label>Prefix (Message se pehle)</label>
-            <input id="prefixName" placeholder="Optional prefix">
-          </div>
-          <div>
-            <label>Suffix (Message ke baad)</label>
-            <input id="suffixName" placeholder="Optional suffix">
-          </div>
+          <div><label>Prefix</label><input id="prefixName" placeholder="Optional prefix"></div>
+          <div><label>Suffix</label><input id="suffixName" placeholder="Optional suffix"></div>
         </div>
-        <label>Mention Numbers (Comma lagakar, optional)</label>
+        <label>Mention Numbers</label>
         <input id="mentionNums" placeholder="919811111111, 919822222222">
-        <label>Upload .TXT File (Har line ek message banegi)</label>
+        <label>Upload .TXT File</label>
         <input type="file" accept=".txt" onchange="uploadMsgTxt(this)">
-        <label>Ya Direct Messages Likhein (Har line alag message)</label>
+        <label>Direct Messages</label>
         <textarea id="msgLines" rows="4" placeholder="Line 1&#10;Line 2&#10;Line 3"></textarea>
         <label>Image (optional)</label>
         <input type="file" accept="image/*" onchange="uploadImg(this)">
@@ -951,11 +980,10 @@ label{display:block;font-size:12px;color:#fed7aa;margin-top:8px}
         <button class="success" onclick="startNonStop()">START NON-STOP SENDER</button>
         <button class="danger" onclick="stopNonStop()">STOP TASK</button>
       </div>
-
       <div class="card">
         <b>BULK TARGET SENDER (.TXT NUMBERS)</b>
         <input type="file" accept=".txt" onchange="uploadTxt(this)">
-        <textarea id="targets" rows="3" placeholder="Numbers or group JIDs (one per line)"></textarea>
+        <textarea id="targets" rows="3" placeholder="Numbers or group JIDs"></textarea>
         <textarea id="msg" rows="2" placeholder="Message / Caption"></textarea>
         <div class="grid">
           <input id="delaySec" type="number" value="2" placeholder="Delay (sec)">
@@ -963,14 +991,10 @@ label{display:block;font-size:12px;color:#fed7aa;margin-top:8px}
         </div>
         <button onclick="sendBulk()">START BULK SENDING</button>
       </div>
-
       <div class="card">
         <b>SPAM / REPORT ACTION</b>
         <input id="reportTarget" placeholder="Target number or group JID">
-        <div class="grid">
-          <input id="reportCount" type="number" value="3">
-          <input id="reportDelay" type="number" value="1">
-        </div>
+        <div class="grid"><input id="reportCount" type="number" value="3"><input id="reportDelay" type="number" value="1"></div>
         <button class="danger" onclick="sendReport()">RUN REPORT / SPAM</button>
       </div>
     </div>
@@ -988,18 +1012,9 @@ label{display:block;font-size:12px;color:#fed7aa;margin-top:8px}
 
     <div id="tab-admin" style="display:none">
       <div class="card row" style="justify-content:flex-start;gap:12px">
-        <img
-          class="avatar"
-          src="/public/admin-avatar.jpg"
-          alt="AASHIQ HATELA"
-          onerror="this.onerror=null;this.src='/admin-banner.svg';"
-        >
-        <div>
-          <b>🚩💥AASHIQ HATELA💥🚩</b>
-          <div style="font-size:12px;color:#fed7aa">Admin Approval Control</div>
-        </div>
+        <img class="avatar" src="/public/admin-avatar.jpg" alt="AASHIQ HATELA" onerror="this.onerror=null;this.src='/admin-banner.svg';">
+        <div><b>🚩💥AASHIQ HATELA💥🚩</b><div style="font-size:12px;color:#fed7aa">Admin Approval Control</div></div>
       </div>
-
       <div class="card">
         <b>ADMIN APPROVAL PANEL</b>
         <button class="success" onclick="loadAdminUsers()">LOAD REQUESTS</button>
@@ -1020,221 +1035,54 @@ label{display:block;font-size:12px;color:#fed7aa;margin-top:8px}
 <script>
 let lastTaskId = "";
 let currentRole = "NONE";
-
-function escapeHtml(s){
-  return String(s||"").replace(/[&<>"']/g,m=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[m]));
-}
-function unlockPanel(role){
-  currentRole = role;
-  document.getElementById("gate").style.display = "none";
-  document.getElementById("appShell").style.display = "block";
-  document.getElementById("navAdmin").style.display = role === "ADMIN" ? "block" : "none";
-  if(role === "ADMIN") loadAdminUsers();
-}
-async function lockPanel(){
-  await fetch("/api/auth/logout",{method:"POST"});
-  currentRole = "NONE";
-  document.getElementById("appShell").style.display = "none";
-  document.getElementById("gate").style.display = "block";
-}
-async function gateRequestAccess(){
-  const phone = gatePhone.value.trim();
-  const r = await fetch("/api/auth/request",{
-    method:"POST",
-    headers:{"Content-Type":"application/json"},
-    body:JSON.stringify({name:gateName.value,phone})
-  });
-  const d = await r.json();
-  if(phone) localStorage.setItem("reqPhone", phone);
-  gateMsg.textContent = d.message || d.error || "";
-  if(d.status === "APPROVED") unlockPanel("USER");
-}
-async function gateCheckAndEnter(){
-  const phone = (gatePhone.value || localStorage.getItem("reqPhone") || "").trim();
-  if(!phone) return alert("Phone / ID daalein");
-  localStorage.setItem("reqPhone", phone);
-  const st = await fetch("/api/auth/status?phone="+encodeURIComponent(phone));
-  const sd = await st.json();
-  if(sd.status !== "APPROVED"){
-    gateMsg.textContent = "Status: " + (sd.status || "NONE") + " — Admin ke approve ka wait karein.";
-    return;
-  }
-  const ent = await fetch("/api/auth/enter",{
-    method:"POST",
-    headers:{"Content-Type":"application/json"},
-    body:JSON.stringify({phone})
-  });
-  const ed = await ent.json();
-  if(!ed.ok) return alert(ed.error || "Access denied");
-  unlockPanel("USER");
-}
-async function gateAdminLogin(){
-  const u = gateAdminUser.value.trim();
-  const p = gateAdminPass.value.trim();
-  const r = await fetch("/api/admin/login",{
-    method:"POST",
-    headers:{"Content-Type":"application/json"},
-    body:JSON.stringify({username:u,password:p})
-  });
-  const d = await r.json();
-  if(!d.ok) return alert(d.error || "Invalid admin login");
-  unlockPanel("ADMIN");
-}
-function showTab(name, el){
-  if(name === "admin" && currentRole !== "ADMIN") return alert("Admin only");
-  ["monitor","sessions","sender","group","admin"].forEach(t=>{
-    document.getElementById("tab-"+t).style.display = t===name ? "block" : "none";
-  });
-  document.querySelectorAll(".nav button").forEach(b=>b.classList.remove("active"));
-  if(el) el.classList.add("active");
-  if(name==="admin" && currentRole==="ADMIN") loadAdminUsers();
-}
-async function refresh(){
-  try{
-    const r = await fetch("/api/monitor");
-    const d = await r.json();
-    status.textContent = d.status;
-    phone.textContent = d.phone ? "Connected: " + d.phone : "Not connected";
-    sessionSelect.options[0].textContent = d.phone ? ("ACTIVE (" + d.phone + ")") : "No Active Session";
-    uptime.textContent = d.uptime;
-    cpuram.textContent = d.cpuPct + "% / " + d.ramMb + "MB";
-    sent.textContent = d.stats.sent;
-    images.textContent = d.stats.images;
-    if(d.pairingCode) pairCode.textContent = d.pairingCode;
-    logs.innerHTML = d.logs.map(l=>'<div class="log">['+escapeHtml(l.level)+'] '+escapeHtml(l.message)+'</div>').join("");
-  }catch(e){ status.textContent = "OFFLINE"; }
-}
-async function loadAdminUsers(){
-  const r = await fetch("/api/admin/users");
-  const d = await r.json();
-  if(!d.ok) return alert(d.error);
-  adminUsers.innerHTML = d.users.map(u=>
-    '<div class="grp"><b>'+escapeHtml(u.name)+'</b> ('+escapeHtml(u.phone)+') - <b>'+escapeHtml(u.status)+'</b>'+
-    '<button onclick="approveUser(\\''+escapeHtml(u.phone)+'\\')">APPROVE</button>'+
-    '<button class="danger" onclick="revokeUser(\\''+escapeHtml(u.phone)+'\\')">REVOKE</button></div>'
-  ).join("");
-}
-async function approveUser(phone){
-  const r = await fetch("/api/admin/approve",{
-    method:"POST",
-    headers:{"Content-Type":"application/json"},
-    body:JSON.stringify({phone})
-  });
-  const d = await r.json();
-  if(!d.ok) return alert(d.error);
-  alert("Approved: " + phone);
-  loadAdminUsers();
-}
-async function revokeUser(phone){
-  const r = await fetch("/api/admin/revoke",{
-    method:"POST",
-    headers:{"Content-Type":"application/json"},
-    body:JSON.stringify({phone})
-  });
-  const d = await r.json();
-  alert(d.ok ? "Revoked: " + phone : d.error);
-  loadAdminUsers();
-}
-async function requestPair(){
-  const r = await fetch("/api/pair",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({phone:pairPhone.value})});
-  const d = await r.json();
-  pairCode.textContent = d.pairingCode || d.error || "WAIT";
-}
-async function uploadTxt(inp){
-  if(!inp.files[0]) return;
-  const fd = new FormData(); fd.append("file", inp.files[0]);
-  const r = await fetch("/api/upload-txt",{method:"POST",body:fd});
-  const d = await r.json();
-  if(d.ok) targets.value = d.lines.join("\\n");
-}
-async function uploadMsgTxt(inp){
-  if(!inp.files[0]) return;
-  const fd = new FormData(); fd.append("file", inp.files[0]);
-  const r = await fetch("/api/upload-messages-txt",{method:"POST",body:fd});
-  const d = await r.json();
-  if(d.ok) msgLines.value = d.lines.join("\\n");
-}
-async function uploadImg(inp){
-  if(!inp.files[0]) return;
-  const fd = new FormData(); fd.append("image", inp.files[0]);
-  const r = await fetch("/api/upload-image",{method:"POST",body:fd});
-  const d = await r.json();
-  if(d.ok) imageUrl.value = d.url;
-}
-async function startNonStop(){
-  const r = await fetch("/api/send-nonstop",{
-    method:"POST",
-    headers:{"Content-Type":"application/json"},
-    body:JSON.stringify({
-      targetType: targetType.value,
-      target: nsTarget.value,
-      delaySec: nsDelay.value,
-      prefix: prefixName.value,
-      suffix: suffixName.value,
-      mentions: mentionNums.value,
-      messages: msgLines.value,
-      repeatCount: nsRepeat.value,
-      imageUrl: imageUrl.value
-    })
-  });
-  const d = await r.json();
-  if(d.ok){ lastTaskId = d.taskId; alert("Started: " + d.taskId); } else alert(d.error);
-}
-async function stopNonStop(){
-  if(!lastTaskId) return alert("No running taskId");
-  const r = await fetch("/api/stop-task",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({taskId:lastTaskId})});
-  const d = await r.json();
-  alert(d.ok ? "Stopped: " + d.taskId : d.error);
-}
-async function sendBulk(){
-  const r = await fetch("/api/send-bulk",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({
-    targets: targets.value, message: msg.value, delaySec: delaySec.value, repeatCount: repeatCount.value, imageUrl: imageUrl.value
-  })});
-  const d = await r.json();
-  alert(d.ok ? "Task started: " + d.taskId : d.error);
-}
-async function sendReport(){
-  const r = await fetch("/api/spam-report",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({
-    target: reportTarget.value, count: reportCount.value, delaySec: reportDelay.value
-  })});
-  const d = await r.json();
-  alert(d.ok ? "Processed: " + d.processed : d.error);
-}
-async function fetchGroups(){
-  const r = await fetch("/api/groups");
-  const d = await r.json();
-  if(!d.ok) return alert(d.error);
-  const box = document.getElementById("groupList");
-  box.innerHTML = d.groups.map(g=>'<div class="grp" data-gid="'+escapeHtml(g.id)+'"><b>'+escapeHtml(g.subject)+'</b><br><small>'+escapeHtml(g.id)+' ('+Number(g.participants||0)+')</small></div>').join("");
-  box.querySelectorAll(".grp").forEach(el=>{
-    el.onclick = ()=>{ groupId.value = el.dataset.gid || ""; };
-  });
-}
-async function renameGroup(){
-  const r = await fetch("/api/group-rename",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({groupId:groupId.value,name:groupName.value})});
-  const d = await r.json();
-  alert(d.ok ? "Group renamed" : d.error);
-}
-async function renameProfile(){
-  const r = await fetch("/api/profile-rename",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({name:profileName.value})});
-  const d = await r.json();
-  alert(d.ok ? "Profile name updated" : d.error);
-}
+function escapeHtml(s){ return String(s||"").replace(/[&<>"']/g,m=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[m])); }
+function unlockPanel(role){ currentRole=role; gate.style.display="none"; appShell.style.display="block"; navAdmin.style.display=role==="ADMIN"?"block":"none"; if(role==="ADMIN") loadAdminUsers(); }
+async function lockPanel(){ await fetch("/api/auth/logout",{method:"POST"}); currentRole="NONE"; appShell.style.display="none"; gate.style.display="block"; }
+async function gateRequestAccess(){ const phone=gatePhone.value.trim(); const r=await fetch("/api/auth/request",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({name:gateName.value,phone})}); const d=await r.json(); if(phone) localStorage.setItem("reqPhone",phone); gateMsg.textContent=d.message||d.error||""; if(d.status==="APPROVED") unlockPanel("USER"); }
+async function gateCheckAndEnter(){ const phone=(gatePhone.value||localStorage.getItem("reqPhone")||"").trim(); if(!phone) return alert("Phone / ID daalein"); localStorage.setItem("reqPhone",phone); const st=await fetch("/api/auth/status?phone="+encodeURIComponent(phone)); const sd=await st.json(); if(sd.status!=="APPROVED"){ gateMsg.textContent="Status: "+(sd.status||"NONE")+" — Admin ke approve ka wait karein."; return; } const ent=await fetch("/api/auth/enter",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({phone})}); const ed=await ent.json(); if(!ed.ok) return alert(ed.error||"Access denied"); unlockPanel("USER"); }
+async function gateAdminLogin(){ const r=await fetch("/api/admin/login",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({username:gateAdminUser.value.trim(),password:gateAdminPass.value.trim()})}); const d=await r.json(); if(!d.ok) return alert(d.error||"Invalid admin login"); unlockPanel("ADMIN"); }
+function showTab(name,el){ if(name==="admin" && currentRole!=="ADMIN") return alert("Admin only"); ["monitor","sessions","sender","group","admin"].forEach(t=>document.getElementById("tab-"+t).style.display=t===name?"block":"none"); document.querySelectorAll(".nav button").forEach(b=>b.classList.remove("active")); if(el) el.classList.add("active"); if(name==="admin" && currentRole==="ADMIN") loadAdminUsers(); }
+async function refresh(){ try{ const r=await fetch("/api/monitor"); const d=await r.json(); status.textContent=d.status; phone.textContent=d.phone?"Connected: "+d.phone:"Not connected"; sessionSelect.options[0].textContent=d.phone?("ACTIVE ("+d.phone+")"):"No Active Session"; uptime.textContent=d.uptime; cpuram.textContent=d.cpuPct+"% / "+d.ramMb+"MB"; sent.textContent=d.stats.sent; images.textContent=d.stats.images; if(d.pairingCode) pairCode.textContent=d.pairingCode; logs.innerHTML=d.logs.map(l=>'<div class="log">['+escapeHtml(l.level)+'] '+escapeHtml(l.message)+'</div>').join(""); }catch(e){ status.textContent="OFFLINE"; } }
+async function loadAdminUsers(){ const r=await fetch("/api/admin/users"); const d=await r.json(); if(!d.ok) return alert(d.error); adminUsers.innerHTML=d.users.map(u=>'<div class="grp"><b>'+escapeHtml(u.name)+'</b> ('+escapeHtml(u.phone)+') - <b>'+escapeHtml(u.status)+'</b><button onclick="approveUser(\\''+escapeHtml(u.phone)+'\\')">APPROVE</button><button class="danger" onclick="revokeUser(\\''+escapeHtml(u.phone)+'\\')">REVOKE</button></div>').join(""); }
+async function approveUser(phone){ const r=await fetch("/api/admin/approve",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({phone})}); const d=await r.json(); if(!d.ok) return alert(d.error); alert("Approved: "+phone); loadAdminUsers(); }
+async function revokeUser(phone){ const r=await fetch("/api/admin/revoke",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({phone})}); const d=await r.json(); alert(d.ok?"Revoked: "+phone:d.error); loadAdminUsers(); }
+async function requestPair(){ const r=await fetch("/api/pair",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({phone:pairPhone.value})}); const d=await r.json(); pairCode.textContent=d.pairingCode||d.error||"WAIT"; }
+async function uploadTxt(inp){ if(!inp.files[0]) return; const fd=new FormData(); fd.append("file",inp.files[0]); const r=await fetch("/api/upload-txt",{method:"POST",body:fd}); const d=await r.json(); if(d.ok) targets.value=d.lines.join("\\n"); }
+async function uploadMsgTxt(inp){ if(!inp.files[0]) return; const fd=new FormData(); fd.append("file",inp.files[0]); const r=await fetch("/api/upload-messages-txt",{method:"POST",body:fd}); const d=await r.json(); if(d.ok) msgLines.value=d.lines.join("\\n"); }
+async function uploadImg(inp){ if(!inp.files[0]) return; const fd=new FormData(); fd.append("image",inp.files[0]); const r=await fetch("/api/upload-image",{method:"POST",body:fd}); const d=await r.json(); if(d.ok) imageUrl.value=d.url; }
+async function startNonStop(){ const r=await fetch("/api/send-nonstop",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({targetType:targetType.value,target:nsTarget.value,delaySec:nsDelay.value,prefix:prefixName.value,suffix:suffixName.value,mentions:mentionNums.value,messages:msgLines.value,repeatCount:nsRepeat.value,imageUrl:imageUrl.value})}); const d=await r.json(); if(d.ok){ lastTaskId=d.taskId; alert("Started: "+d.taskId); } else alert(d.error); }
+async function stopNonStop(){ if(!lastTaskId) return alert("No running taskId"); const r=await fetch("/api/stop-task",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({taskId:lastTaskId})}); const d=await r.json(); alert(d.ok?"Stopped: "+d.taskId:d.error); }
+async function sendBulk(){ const r=await fetch("/api/send-bulk",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({targets:targets.value,message:msg.value,delaySec:delaySec.value,repeatCount:repeatCount.value,imageUrl:imageUrl.value})}); const d=await r.json(); alert(d.ok?"Task started: "+d.taskId:d.error); }
+async function sendReport(){ const r=await fetch("/api/spam-report",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({target:reportTarget.value,count:reportCount.value,delaySec:reportDelay.value})}); const d=await r.json(); alert(d.ok?"Processed: "+d.processed:d.error); }
+async function fetchGroups(){ const r=await fetch("/api/groups"); const d=await r.json(); if(!d.ok) return alert(d.error); const box=document.getElementById("groupList"); box.innerHTML=d.groups.map(g=>'<div class="grp" data-gid="'+escapeHtml(g.id)+'"><b>'+escapeHtml(g.subject)+'</b><br><small>'+escapeHtml(g.id)+' ('+Number(g.participants||0)+')</small></div>').join(""); box.querySelectorAll(".grp").forEach(el=>el.onclick=()=>groupId.value=el.dataset.gid||""); }
+async function renameGroup(){ const r=await fetch("/api/group-rename",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({groupId:groupId.value,name:groupName.value})}); const d=await r.json(); alert(d.ok?"Group renamed":d.error); }
+async function renameProfile(){ const r=await fetch("/api/profile-rename",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({name:profileName.value})}); const d=await r.json(); alert(d.ok?"Profile name updated":d.error); }
 async function clearLogs(){ await fetch("/api/logs/clear",{method:"POST"}); refresh(); }
-
-(async function init(){
-  const savedPhone = localStorage.getItem("reqPhone") || "";
-  if(savedPhone) gatePhone.value = savedPhone;
-  const r = await fetch("/api/auth/status");
-  const d = await r.json();
-  if(d.authenticated && d.role === "ADMIN") unlockPanel("ADMIN");
-  else if(d.authenticated && d.role === "USER") unlockPanel("USER");
-  refresh();
-  setInterval(refresh, 3000);
-})();
+(async function init(){ const savedPhone=localStorage.getItem("reqPhone")||""; if(savedPhone) gatePhone.value=savedPhone; const r=await fetch("/api/auth/status"); const d=await r.json(); if(d.authenticated && d.role==="ADMIN") unlockPanel("ADMIN"); else if(d.authenticated && d.role==="USER") unlockPanel("USER"); refresh(); setInterval(refresh,3000); })();
 </script>
 </body>
 </html>`);
 });
+
+process.on("uncaughtException", (err) => {
+  addLog("error", `uncaughtException: ${err.message}`);
+});
+process.on("unhandledRejection", (reason) => {
+  addLog("error", `unhandledRejection: ${reason?.message || String(reason)}`);
+});
+
+// Auto-clean old uploads every 30 minutes
+cleanupStorage();
+setInterval(cleanupStorage, 30 * 60 * 1000);
+
+// Self-ping every 4 minutes (requires KEEP_ALIVE_URL or RENDER_EXTERNAL_URL)
+if (KEEP_ALIVE_URL) {
+  setInterval(async () => {
+    try {
+      const target = `${KEEP_ALIVE_URL.replace(/\/+$/, "")}/health`;
+      await fetch(target, { signal: AbortSignal.timeout(8000) });
+    } catch (_) {}
+  }, 4 * 60 * 1000);
+}
 
 app.listen(PORT, () => addLog("info", `Panel listening on port ${PORT}`));
