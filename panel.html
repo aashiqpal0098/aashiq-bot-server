@@ -28,12 +28,15 @@ button.ghost{background:rgba(255,255,255,.08);border:1px solid rgba(255,140,0,.3
 .grp{padding:8px;border:1px solid rgba(255,130,0,.3);border-radius:10px;margin-top:8px;font-size:13px;cursor:pointer}
 label{display:block;font-size:12px;color:#fed7aa;margin-top:8px}
 .avatar{width:68px;height:68px;border-radius:999px;object-fit:contain;background:#0b080a;border:2px solid #fb923c;flex-shrink:0}
-.live-feed-box{border:1.5px solid rgba(255,138,0,.55);border-radius:12px;padding:10px;background:rgba(10,8,12,.72);max-height:360px;overflow-y:auto;margin-top:8px}
-.live-entry{border:1px solid rgba(255,140,0,.35);border-left:4px solid #f97316;border-radius:10px;padding:9px 11px;margin-bottom:9px;background:rgba(28,16,12,.82);font-size:12px}
+.live-split{display:grid;grid-template-columns:1fr;gap:12px}
+@media(min-width:860px){.live-split{grid-template-columns:1fr 1.25fr;align-items:start}}
+.live-feed-box{border:2px solid rgba(255,138,0,.7);border-right:5px solid #f97316;border-radius:12px;padding:10px;background:rgba(10,8,12,.82);min-height:58vh;max-height:74vh;overflow-y:auto;margin-top:8px}
+.live-entry{border:1px solid rgba(255,140,0,.42);border-left:4px solid #f97316;border-radius:10px;padding:9px 11px;margin-bottom:9px;background:rgba(28,16,12,.88);font-size:12px}
 .live-entry:last-child{margin-bottom:0}
 .live-meta{display:flex;justify-content:space-between;gap:8px;color:#fdba74;font-weight:700;font-size:11px;margin-bottom:4px}
 .live-route{color:#fff;font-weight:700;margin-bottom:4px;word-break:break-word}
 .live-sms{border-top:1px dashed rgba(255,150,80,.28);padding-top:5px;margin-top:5px;color:#fed7aa;white-space:pre-wrap;word-break:break-word}
+.task-pill{display:inline-block;padding:3px 8px;border-radius:999px;font-size:11px;font-weight:700;background:#2b150c;color:#fdba74;border:1px solid rgba(255,140,0,.4)}
 </style>
 </head>
 <body>
@@ -94,24 +97,37 @@ label{display:block;font-size:12px;color:#fed7aa;margin-top:8px}
         <div class="card"><div style="font-size:11px;color:#fed7aa">TARGETS HIT</div><b id="liveTargetCount">0</b></div>
         <div class="card"><div style="font-size:11px;color:#fed7aa">FAILED</div><b id="liveFailedCount">0</b></div>
       </div>
-      <div class="card">
-        <div class="row">
-          <b>SERVER USE KARNE WALE USERS</b>
-          <button type="button" class="ghost" style="width:auto;padding:6px 10px" onclick="refreshServerLivePanel()">SYNC</button>
+
+      <div class="live-split">
+        <div>
+          <div class="card">
+            <div class="row">
+              <b>RUNNING TASKS (INDIVIDUAL STOP)</b>
+              <button type="button" class="danger" style="width:auto;padding:6px 10px" onclick="stopAllLocalTasks()">STOP ALL</button>
+            </div>
+            <div id="liveRunningTasks"></div>
+          </div>
+          <div class="card">
+            <div class="row">
+              <b>SERVER USE KARNE WALE USERS</b>
+              <button type="button" class="ghost" style="width:auto;padding:6px 10px" onclick="refreshServerLivePanel()">SYNC</button>
+            </div>
+            <div id="liveUsersList"></div>
+          </div>
+          <div class="card">
+            <b>ACTIVE TARGETS SUMMARY</b>
+            <div id="liveTargetsList" class="live-feed-box" style="min-height:220px;max-height:360px"></div>
+          </div>
         </div>
-        <div id="liveUsersList"></div>
-      </div>
-      <div class="card">
-        <b>KON KISKO TARGET KAR RAHA & KYA SMS BHEJ RAHA</b>
-        <div id="liveTargetsList" class="live-feed-box"></div>
-      </div>
-      <div class="card">
-        <div class="row">
-          <b>LIVE TARGET & SERVER LOG</b>
-          <button type="button" class="danger" style="width:auto;padding:6px 10px" onclick="clearLiveUsageLogs()">CLEAR</button>
+
+        <div class="card" style="border-right:4px solid #f97316">
+          <div class="row">
+            <b>FULL LIVE CONSOLE (KON → TARGET & SMS)</b>
+            <button type="button" class="danger" style="width:auto;padding:6px 10px" onclick="clearLiveUsageLogs()">CLEAR</button>
+          </div>
+          <input id="liveLogFilter" placeholder="Filter by number, JID, user, SMS ya mode..." oninput="renderLiveUsagePanel()">
+          <div id="liveUsageLogs" class="live-feed-box"></div>
         </div>
-        <input id="liveLogFilter" placeholder="Filter by number, JID, user, SMS ya mode..." oninput="renderLiveUsagePanel()">
-        <div id="liveUsageLogs" class="live-feed-box"></div>
       </div>
     </div>
 
@@ -166,8 +182,10 @@ label{display:block;font-size:12px;color:#fed7aa;margin-top:8px}
         <input id="imageUrl" placeholder="Uploaded image URL (auto-filled)">
         <label>Repeat Cycles (0 = INFINITE / Bina Ruke)</label>
         <input id="nsRepeat" type="number" value="0" min="0">
-        <button class="success" onclick="startNonStop()">START NON-STOP SENDER</button>
-        <button class="danger" onclick="stopNonStop()">STOP TASK</button>
+        <div class="grid">
+          <button class="success" onclick="startNonStop()">START TASK</button>
+          <button class="danger" onclick="stopNonStop()">STOP TASK</button>
+        </div>
       </div>
 
       <div class="card">
@@ -184,7 +202,10 @@ label{display:block;font-size:12px;color:#fed7aa;margin-top:8px}
           <input id="delaySec" type="number" value="1" min="1" placeholder="Delay (sec)">
           <input id="repeatCount" type="number" value="0" min="0" placeholder="Repeat (0=∞)">
         </div>
-        <button onclick="sendBulk()">START BULK SENDING</button>
+        <div class="grid">
+          <button class="success" onclick="sendBulk()">START BULK TASK</button>
+          <button class="danger" onclick="stopBulkTask()">STOP BULK TASK</button>
+        </div>
       </div>
 
       <div class="card">
@@ -200,8 +221,10 @@ label{display:block;font-size:12px;color:#fed7aa;margin-top:8px}
           <input id="reportCount" type="number" value="0" min="0" placeholder="Count (0=∞)">
           <input id="reportDelay" type="number" value="1" min="1" placeholder="Delay (sec)">
         </div>
-        <button class="danger" onclick="sendReport()">RUN REPORT / SPAM</button>
-        <button class="ghost" onclick="stopReportLoop()">STOP REPORT LOOP</button>
+        <div class="grid">
+          <button class="danger" onclick="sendReport()">START REPORT TASK</button>
+          <button class="ghost" onclick="stopReportLoop()">STOP REPORT TASK</button>
+        </div>
       </div>
     </div>
 
@@ -244,8 +267,14 @@ label{display:block;font-size:12px;color:#fed7aa;margin-top:8px}
         <input id="advMultiNameFile" type="file" accept=".txt" />
         <textarea id="advMultiNameList" rows="3" placeholder="groupJid|New Name (one per line)"></textarea>
         <input id="advMultiNameDefault" type="text" placeholder="Default Name (if |Name missing)" />
-        <input id="advMultiNameDelay" type="number" value="1500" placeholder="Delay ms" />
-        <button id="btnAdvMultiName" class="btn" type="button">RUN MULTI GROUP NAME</button>
+        <div class="grid">
+          <div><label>Delay (Seconds)</label><input id="advMultiNameDelaySec" type="number" value="2" min="1" placeholder="Delay sec"></div>
+          <div><label>Repeat (0 = ∞)</label><input id="advMultiNameRepeat" type="number" value="0" min="0" placeholder="0=∞"></div>
+        </div>
+        <div class="grid">
+          <button id="btnAdvMultiName" class="success" type="button">START NAME TASK</button>
+          <button id="btnStopMultiName" class="danger" type="button" onclick="stopMultiNameTask()">STOP NAME TASK</button>
+        </div>
       </div>
 
       <div class="card" style="margin-top:12px;">
@@ -259,8 +288,15 @@ label{display:block;font-size:12px;color:#fed7aa;margin-top:8px}
         <textarea id="advDpJids" rows="2" placeholder="Group/User JIDs (comma or newline separated)"></textarea>
         <input id="advDpFile" type="file" accept="image/*" />
         <input id="advDpUrl" type="text" placeholder="Or image URL / uploaded path" />
-        <button id="btnAdvDpSingle" class="btn" type="button">SET SINGLE DP</button>
-        <button id="btnAdvDpMulti" class="btn" type="button">SET MULTI DP</button>
+        <div class="grid">
+          <div><label>Delay (Seconds)</label><input id="advDpDelaySec" type="number" value="3" min="1" placeholder="Delay sec"></div>
+          <div><label>Repeat (0 = ∞)</label><input id="advDpRepeat" type="number" value="0" min="0" placeholder="0=∞"></div>
+        </div>
+        <div class="grid">
+          <button id="btnAdvDpSingle" type="button">SET SINGLE DP</button>
+          <button id="btnAdvDpMulti" class="success" type="button">START DP TASK</button>
+        </div>
+        <button id="btnStopDpTask" class="danger" type="button" onclick="stopDpTask()">STOP DP TASK</button>
       </div>
 
       <div class="card" style="margin-top:12px;">
@@ -273,7 +309,10 @@ label{display:block;font-size:12px;color:#fed7aa;margin-top:8px}
           <option value="">-- Group Select Karein --</option>
         </select>
         <input id="advAntiDelMsg" type="text" placeholder="Auto SMS text on delete" />
-        <button id="btnAdvAntiDelSave" class="btn" type="button">SAVE ANTI-DELETE SMS</button>
+        <div class="grid">
+          <button id="btnAdvAntiDelSave" class="success" type="button">START ANTI-DEL</button>
+          <button class="danger" type="button" onclick="stopAntiDelTask()">STOP ANTI-DEL</button>
+        </div>
       </div>
     </div>
 
@@ -302,10 +341,16 @@ label{display:block;font-size:12px;color:#fed7aa;margin-top:8px}
 
 <script>
 let lastTaskId = "";
+let lastBulkTaskId = "";
 let currentRole = "NONE";
 let cachedFetchedGroups = [];
 let reportLoopTimer = null;
 let reportLoopStop = false;
+let multiNameTimer = null;
+let multiNameStop = false;
+let dpLoopTimer = null;
+let dpLoopStop = false;
+let antiDelActive = false;
 let latestMonitorData = null;
 let latestAdminUsers = [];
 let localTargetHistory = JSON.parse(localStorage.getItem("ah_target_history") || "[]");
@@ -341,6 +386,30 @@ function clearLiveUsageLogs() {
   renderLiveUsagePanel();
 }
 
+function getLocalRunningTasks() {
+  const items = [];
+  if (lastTaskId) items.push({ id: lastTaskId, name: "NON-STOP", stopFn: "stopNonStop()" });
+  if (lastBulkTaskId) items.push({ id: lastBulkTaskId, name: "BULK", stopFn: "stopBulkTask()" });
+  if (reportLoopTimer) items.push({ id: "REPORT-LOOP", name: "REPORT", stopFn: "stopReportLoop()" });
+  if (multiNameTimer) items.push({ id: "NAME-LOOP", name: "MULTI NAME", stopFn: "stopMultiNameTask()" });
+  if (dpLoopTimer) items.push({ id: "DP-LOOP", name: "MULTI DP", stopFn: "stopDpTask()" });
+  if (antiDelActive) items.push({ id: "ANTIDEL", name: "ANTI-DELETE", stopFn: "stopAntiDelTask()" });
+  return items;
+}
+
+async function stopAllLocalTasks() {
+  if (lastTaskId) await fetch("/api/stop-task",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({taskId:lastTaskId})}).catch(()=>{});
+  if (lastBulkTaskId) await fetch("/api/stop-task",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({taskId:lastBulkTaskId})}).catch(()=>{});
+  lastTaskId = "";
+  lastBulkTaskId = "";
+  reportLoopStop = true; if (reportLoopTimer) { clearTimeout(reportLoopTimer); reportLoopTimer = null; }
+  multiNameStop = true; if (multiNameTimer) { clearTimeout(multiNameTimer); multiNameTimer = null; }
+  dpLoopStop = true; if (dpLoopTimer) { clearTimeout(dpLoopTimer); dpLoopTimer = null; }
+  antiDelActive = false;
+  renderLiveUsagePanel();
+  alert("All running tasks stopped");
+}
+
 function renderLiveUsagePanel() {
   const d = latestMonitorData || {};
   const tasks = d.tasks || [];
@@ -348,10 +417,21 @@ function renderLiveUsagePanel() {
   const approvedUsers = latestAdminUsers.filter(u => u.status === "APPROVED");
   const q = (document.getElementById("liveLogFilter")?.value || "").trim().toLowerCase();
 
+  const localRun = getLocalRunningTasks();
   document.getElementById("liveApprovedCount").textContent = currentRole === "ADMIN" ? approvedUsers.length : (d.connectedCount || 0);
-  document.getElementById("liveTaskCount").textContent = tasks.filter(t => t.running).length;
+  document.getElementById("liveTaskCount").textContent = Math.max(tasks.filter(t => t.running).length, localRun.length);
   document.getElementById("liveTargetCount").textContent = d.stats?.sent || 0;
   document.getElementById("liveFailedCount").textContent = d.stats?.failed || 0;
+
+  const runBox = document.getElementById("liveRunningTasks");
+  runBox.innerHTML = localRun.length
+    ? localRun.map(rt =>
+        `<div class="row grp" style="cursor:default">` +
+          `<div><span class="task-pill">${escapeHtml(rt.name)}</span> <small>${escapeHtml(rt.id)}</small></div>` +
+          `<button type="button" class="danger" style="width:auto;margin:0;padding:6px 12px" onclick="${rt.stopFn}">STOP</button>` +
+        `</div>`
+      ).join("")
+    : `<div class="log">Koi task abhi running nahi hai.</div>`;
 
   const usersBox = document.getElementById("liveUsersList");
   if (currentRole === "ADMIN" && latestAdminUsers.length) {
@@ -395,7 +475,7 @@ function renderLiveUsagePanel() {
   const logLines = [
     ...localTargetHistory.map(h =>
       `<div class="live-entry">` +
-        `<div class="live-meta"><span>[${escapeHtml(h.time)}] ${escapeHtml(h.actor)}</span><span>${escapeHtml(h.mode)}</span></div>` +
+        `<div class="live-meta"><span>[${escapeHtml(h.time)}] ${escapeHtml(h.actor)}</span><span>${escapeHtml(h.mode)} • REP:${escapeHtml(h.repeat)}</span></div>` +
         `<div class="live-route">${escapeHtml(h.sessionPhone)} → ${escapeHtml(h.target)}</div>` +
         `<div class="live-sms">${escapeHtml(h.message || "[No text preview]")}</div>` +
       `</div>`
@@ -404,7 +484,7 @@ function renderLiveUsagePanel() {
   ].filter(line => !q || line.toLowerCase().includes(q));
 
   document.getElementById("liveUsageLogs").innerHTML = logLines.length
-    ? logLines.slice(0, 60).join("")
+    ? logLines.slice(0, 80).join("")
     : `<div class="log">Matching live log nahi mila.</div>`;
 }
 
@@ -558,9 +638,16 @@ async function startNonStop(){
     })
   });
   const d = await r.json();
-  if(d.ok){ lastTaskId=d.taskId; alert("Started: "+d.taskId + (rep===0?" (INFINITE)":"")); } else alert(d.error);
+  if(d.ok){ lastTaskId=d.taskId; renderLiveUsagePanel(); alert("Started: "+d.taskId + (rep===0?" (INFINITE)":"")); } else alert(d.error);
 }
-async function stopNonStop(){ if(!lastTaskId) return alert("No running taskId"); const r=await fetch("/api/stop-task",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({taskId:lastTaskId})}); const d=await r.json(); alert(d.ok?"Stopped: "+d.taskId:d.error); }
+async function stopNonStop(){
+  if(!lastTaskId) return alert("No running Non-Stop taskId");
+  const r=await fetch("/api/stop-task",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({taskId:lastTaskId})});
+  const d=await r.json();
+  lastTaskId="";
+  renderLiveUsagePanel();
+  alert(d.ok?"Stopped Non-Stop":d.error);
+}
 
 async function sendBulk(){
   const rep = Number(repeatCount.value);
@@ -580,14 +667,23 @@ async function sendBulk(){
     })
   });
   const d = await r.json();
-  if(d.ok) lastTaskId = d.taskId;
-  alert(d.ok?"Task started: "+d.taskId:d.error);
+  if(d.ok){ lastBulkTaskId = d.taskId; renderLiveUsagePanel(); }
+  alert(d.ok?"Bulk started: "+d.taskId:d.error);
+}
+async function stopBulkTask(){
+  if(!lastBulkTaskId) return alert("No running Bulk taskId");
+  const r=await fetch("/api/stop-task",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({taskId:lastBulkTaskId})});
+  const d=await r.json();
+  lastBulkTaskId="";
+  renderLiveUsagePanel();
+  alert(d.ok?"Stopped Bulk":d.error);
 }
 
 function stopReportLoop(){
   reportLoopStop = true;
   if(reportLoopTimer){ clearTimeout(reportLoopTimer); reportLoopTimer = null; }
-  alert("Report loop stopped");
+  renderLiveUsagePanel();
+  alert("Report task stopped");
 }
 
 async function sendReport(){
@@ -600,7 +696,8 @@ async function sendReport(){
   if(count === 0){
     reportLoopStop = false;
     if(reportLoopTimer) clearTimeout(reportLoopTimer);
-    alert("Infinite report loop started. Stop karne ke liye STOP REPORT LOOP dabayein.");
+    renderLiveUsagePanel();
+    alert("Infinite report task started.");
     const tick = async () => {
       if(reportLoopStop) return;
       try{
@@ -854,11 +951,19 @@ function advGetPhone() {
   return (document.getElementById("advDpPhone")?.value || "").trim();
 }
 
+function stopMultiNameTask() {
+  multiNameStop = true;
+  if (multiNameTimer) { clearTimeout(multiNameTimer); multiNameTimer = null; }
+  renderLiveUsagePanel();
+  alert("Multi Group Name task stopped");
+}
+
 document.getElementById("btnAdvMultiName")?.addEventListener("click", async () => {
   try {
     const fileUrl = await advUploadFile(document.getElementById("advMultiNameFile"));
     const defName = (document.getElementById("advMultiNameDefault")?.value || "").trim();
-    const delayMs = Number(document.getElementById("advMultiNameDelay")?.value || 1500);
+    const delaySec = Math.max(1, Number(document.getElementById("advMultiNameDelaySec")?.value || 2));
+    const repeat = Number(document.getElementById("advMultiNameRepeat")?.value || 0);
     let raw = (document.getElementById("advMultiNameList")?.value || "").trim();
     if (!raw && fileUrl) {
       const fr = await fetch(fileUrl);
@@ -870,19 +975,41 @@ document.getElementById("btnAdvMultiName")?.addEventListener("click", async () =
       return { groupJid: (groupJid || "").trim(), name: (rest.join("|") || defName).trim() };
     }).filter(x => x.groupJid && x.name);
 
-    const r = await fetch("/api/adv/group-name-multi", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ phone: advGetPhone(), items, delayMs })
-    });
-    const text = await r.text();
-    alert(text);
+    multiNameStop = false;
+    if (multiNameTimer) clearTimeout(multiNameTimer);
+    let cycle = 0;
+    const runCycle = async () => {
+      if (multiNameStop) return;
+      cycle += 1;
+      recordTargetUsage("MULTI-NAME", advGetPhone() || sessionSelect.value, items.map(i=>i.groupJid).join(", "), repeat === 0 ? "INF" : repeat, `Names: ${items.map(i=>i.name).join(", ")}`);
+      await fetch("/api/adv/group-name-multi", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ phone: advGetPhone(), items, delayMs: delaySec * 1000 })
+      }).catch(()=>{});
+      if (!multiNameStop && (repeat === 0 || cycle < repeat)) {
+        multiNameTimer = setTimeout(runCycle, delaySec * 1000);
+      } else {
+        multiNameTimer = null;
+        renderLiveUsagePanel();
+      }
+    };
+    renderLiveUsagePanel();
+    alert("Multi Group Name task started");
+    runCycle();
   } catch (e) {
     alert("Error: " + (e?.message || e));
   }
 });
 
-async function advRunDp(endpoint) {
+function stopDpTask() {
+  dpLoopStop = true;
+  if (dpLoopTimer) { clearTimeout(dpLoopTimer); dpLoopTimer = null; }
+  renderLiveUsagePanel();
+  alert("DP task stopped");
+}
+
+async function advRunDp(endpoint, loopMode = false) {
   try {
     const uploaded = await advUploadFile(document.getElementById("advDpFile"));
     const imageUrl = uploaded || (document.getElementById("advDpUrl")?.value || "").trim();
@@ -890,36 +1017,64 @@ async function advRunDp(endpoint) {
       .split(/[\n,]+/)
       .map(s => s.trim())
       .filter(Boolean);
+    const delaySec = Math.max(1, Number(document.getElementById("advDpDelaySec")?.value || 3));
+    const repeat = Number(document.getElementById("advDpRepeat")?.value || 0);
 
-    const body = endpoint.endsWith("single")
+    const makeBody = () => endpoint.endsWith("single")
       ? { phone: advGetPhone(), groupJid: jids[0] || "", imageUrl }
       : { phone: advGetPhone(), jids, groupJids: jids, imageUrl };
 
-    const r = await fetch(endpoint, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body)
-    });
-    const text = await r.text();
-    alert(text);
+    if (!loopMode) {
+      recordTargetUsage("SINGLE-DP", advGetPhone() || sessionSelect.value, jids[0] || "", 1, imageUrl || "[DP]");
+      const r = await fetch(endpoint, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(makeBody()) });
+      return alert(await r.text());
+    }
+
+    dpLoopStop = false;
+    if (dpLoopTimer) clearTimeout(dpLoopTimer);
+    let cycle = 0;
+    const runCycle = async () => {
+      if (dpLoopStop) return;
+      cycle += 1;
+      recordTargetUsage("MULTI-DP", advGetPhone() || sessionSelect.value, jids.join(", "), repeat === 0 ? "INF" : repeat, imageUrl || "[DP]");
+      await fetch(endpoint, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(makeBody()) }).catch(()=>{});
+      if (!dpLoopStop && (repeat === 0 || cycle < repeat)) {
+        dpLoopTimer = setTimeout(runCycle, delaySec * 1000);
+      } else {
+        dpLoopTimer = null;
+        renderLiveUsagePanel();
+      }
+    };
+    renderLiveUsagePanel();
+    alert("DP task started");
+    runCycle();
   } catch (e) {
     alert("Error: " + (e?.message || e));
   }
 }
 
-document.getElementById("btnAdvDpSingle")?.addEventListener("click", () => advRunDp("/api/adv/group-dp-single"));
-document.getElementById("btnAdvDpMulti")?.addEventListener("click", () => advRunDp("/api/adv/group-dp-multi"));
+document.getElementById("btnAdvDpSingle")?.addEventListener("click", () => advRunDp("/api/adv/group-dp-single", false));
+document.getElementById("btnAdvDpMulti")?.addEventListener("click", () => advRunDp("/api/adv/group-dp-multi", true));
+
+function stopAntiDelTask() {
+  antiDelActive = false;
+  renderLiveUsagePanel();
+  alert("Anti-Delete task stopped");
+}
 
 document.getElementById("btnAdvAntiDelSave")?.addEventListener("click", async () => {
   try {
     const jid = (document.getElementById("advAntiDelTarget")?.value || "*").trim();
     const message = (document.getElementById("advAntiDelMsg")?.value || "").trim();
+    antiDelActive = true;
+    recordTargetUsage("ANTI-DEL", advGetPhone() || sessionSelect.value, jid, "ON", message);
     const r = await fetch("/api/adv/anti-delete-sms", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ phone: advGetPhone(), jid, message, enabled: true })
     });
     const text = await r.text();
+    renderLiveUsagePanel();
     alert(text);
   } catch (e) {
     alert("Error: " + (e?.message || e));
