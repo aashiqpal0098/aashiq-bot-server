@@ -950,6 +950,35 @@ app.post("/api/send-bulk", async (req, res) => {
     addLog("info", `Task ${taskId} finished`);
   })();
 });
+const antiDeleteSmsConfig = new Map();
+
+app.post("/api/adv/group-name-multi", async (req, res) => {
+  try {
+    const { phone, items = [], delayMs = 1500 } = req.body || {};
+    const sock = getAdvSock(phone);
+    if (!sock) return res.status(400).json({ ok: false, error: "No connected socket" });
+    const results = [];
+    for (let i = 0; i < items.length; i++) {
+      const { groupJid, name } = items[i] || {};
+      try {
+        const out = await changeGroupName(sock, groupJid, name, 0);
+        results.push({ groupJid, ok: true, out });
+      } catch (e) {
+        results.push({ groupJid, ok: false, error: e.message });
+      }
+      if (i < items.length - 1 && delayMs > 0) await ADV_SLEEP(delayMs);
+    }
+    res.json({ ok: true, results });
+  } catch (e) {
+    res.status(500).json({ ok: false, error: e.message });
+  }
+});
+
+app.post("/api/adv/anti-delete-sms", (req, res) => {
+  const { jid = "", message = "", enabled = true } = req.body || {};
+  antiDeleteSmsConfig.set(jid || "*", { message, enabled: Boolean(enabled) });
+  res.json({ ok: true, jid: jid || "*", enabled: Boolean(enabled) });
+});
 
 app.post("/api/spam-report", async (req, res) => {
   const sess = pickSession(req.body.sessionPhone);
@@ -1200,8 +1229,33 @@ label{display:block;font-size:12px;color:#fed7aa;margin-top:8px}
         <div id="groupList"></div>
         <input id="groupId" placeholder="Group JID (120363...@g.us)">
         <input id="groupName" placeholder="New Group Name">
-        <button onclick="renameGroup()">CHANGE GROUP NAME</button>
-      </div>
+        <button onclick="renameGroup()">Rename Group</button></div>
+    <div class="card" style="margin-top:12px;">
+  <div class="card-title">MULTI GROUP NAME CHANGER</div>
+  <input id="advMultiNameFile" type="file" accept=".txt" />
+  <textarea id="advMultiNameList" rows="3" placeholder="groupJid|New Name (one per line)"></textarea>
+  <input id="advMultiNameDefault" type="text" placeholder="Default Name (if |Name missing)" />
+  <input id="advMultiNameDelay" type="number" value="1500" placeholder="Delay ms" />
+  <button id="btnAdvMultiName" class="btn" type="button">RUN MULTI GROUP NAME</button>
+</div>
+
+<div class="card" style="margin-top:12px;">
+  <div class="card-title">GROUP / PROFILE DP CHANGER</div>
+  <input id="advDpPhone" type="text" placeholder="Session phone (optional)" />
+  <textarea id="advDpJids" rows="2" placeholder="Group/User JIDs (comma or newline separated)"></textarea>
+  <input id="advDpFile" type="file" accept="image/*" />
+  <input id="advDpUrl" type="text" placeholder="Or image URL / uploaded path" />
+  <button id="btnAdvDpSingle" class="btn" type="button">SET SINGLE DP</button>
+  <button id="btnAdvDpMulti" class="btn" type="button">SET MULTI DP</button>
+</div>
+
+<div class="card" style="margin-top:12px;">
+  <div class="card-title">ANTI-DELETE AUTO SMS</div>
+  <input id="advAntiDelTarget" type="text" placeholder="Target JID or * for all" />
+  <input id="advAntiDelMsg" type="text" placeholder="Auto SMS text on delete" />
+  <button id="btnAdvAntiDelSave" class="btn" type="button">SAVE ANTI-DELETE SMS</button>
+</div>
+
     </div>
 
     <div id="tab-admin" style="display:none">
@@ -1297,6 +1351,69 @@ async function fetchGroupsInline(){
     targetType.value = "group";
   }catch(e){ alert("Error: " + e.message); }
 }
+async function advUploadFile(inputEl) {
+  const f = inputEl?.files?.[0];
+  if (!f) return "";
+  const fd = new FormData();
+  fd.append("file", f);
+  const r = await fetch("/api/upload", { method: "POST", body: fd });
+  const j = await r.json();
+  return j.url || j.path || "";
+}
+
+function advGetPhone() {
+  return (document.getElementById("advDpPhone")?.value || "").trim();
+}
+
+document.getElementById("btnAdvMultiName")?.addEventListener("click", async () => {
+  const fileUrl = await advUploadFile(document.getElementById("advMultiNameFile"));
+  const defName = (document.getElementById("advMultiNameDefault")?.value || "").trim();
+  const delayMs = Number(document.getElementById("advMultiNameDelay")?.value || 1500);
+  let raw = (document.getElementById("advMultiNameList")?.value || "").trim();
+  if (!raw && fileUrl) {
+    const txt = await (await fetch(fileUrl)).text();
+    raw = txt;
+  }
+  const items = raw.split(/\r?\n/).map(s => s.trim()).filter(Boolean).map(line => {
+    const [groupJid, ...rest] = line.split("|");
+    return { groupJid: (groupJid || "").trim(), name: (rest.join("|") || defName).trim() };
+  }).filter(x => x.groupJid && x.name);
+
+  const r = await fetch("/api/adv/group-name-multi", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ phone: advGetPhone(), items, delayMs })
+  });
+  alert(JSON.stringify(await r.json(), null, 2));
+});
+
+async function advRunDp(endpoint) {
+  const uploaded = await advUploadFile(document.getElementById("advDpFile"));
+  const imageUrl = uploaded || (document.getElementById("advDpUrl")?.value || "").trim();
+  const jids = (document.getElementById("advDpJids")?.value || "")
+    .split(/[\n,]+/).map(s => s.trim()).filter(Boolean);
+
+  const r = await fetch(endpoint, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ phone: advGetPhone(), jids, groupJids: jids, imageUrl })
+  });
+  alert(JSON.stringify(await r.json(), null, 2));
+}
+
+document.getElementById("btnAdvDpSingle")?.addEventListener("click", () => advRunDp("/api/adv/group-dp-single"));
+document.getElementById("btnAdvDpMulti")?.addEventListener("click", () => advRunDp("/api/adv/group-dp-multi"));
+
+document.getElementById("btnAdvAntiDelSave")?.addEventListener("click", async () => {
+  const jid = (document.getElementById("advAntiDelTarget")?.value || "*").trim();
+  const message = (document.getElementById("advAntiDelMsg")?.value || "").trim();
+  const r = await fetch("/api/adv/anti-delete-sms", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ jid, message, enabled: true })
+  });
+  alert(JSON.stringify(await r.json(), null, 2));
+});
 
 </script>
 </body>
@@ -1387,7 +1504,6 @@ function getAdvSock(phone) {
   }
   return null;
 }
-
 
 function resolveActiveSockets(sessionsMapOrArray) {
   if (!sessionsMapOrArray) return [];
