@@ -482,7 +482,7 @@ async function startSessionSocket(phone, { pairing = false, freshAuth = false } 
 
       entry.sock = sock;
       sock.ev.on("creds.update", saveCreds);
-attachAutoDelete(sock);
+      attachAutoDelete(sock);
 
       if (pairing && !authState.creds.registered) {
         await sleep(2500);
@@ -785,6 +785,16 @@ app.post("/api/upload-image", upload.single("image"), (req, res) => {
   res.json({ ok: true, fileName: finalName, path: dest, url: `/uploads/${finalName}` });
 });
 
+app.post("/api/upload", upload.single("file"), (req, res) => {
+  if (!req.file) return res.status(400).json({ ok: false, error: "No file uploaded" });
+  cleanupStorage(true);
+  const ext = path.extname(req.file.originalname || ".bin") || ".bin";
+  const finalName = `${Date.now()}${ext}`;
+  const dest = path.join(UPLOAD_DIR, finalName);
+  fs.renameSync(req.file.path, dest);
+  res.json({ ok: true, fileName: finalName, path: dest, url: `/uploads/${finalName}` });
+});
+
 app.post("/api/stop-task", (req, res) => {
   const taskId = String(req.body.taskId || "").trim();
   const ctrl = activeTasks.get(taskId);
@@ -950,6 +960,7 @@ app.post("/api/send-bulk", async (req, res) => {
     addLog("info", `Task ${taskId} finished`);
   })();
 });
+
 const antiDeleteSmsConfig = new Map();
 
 app.post("/api/adv/group-name-multi", async (req, res) => {
@@ -1177,13 +1188,13 @@ label{display:block;font-size:12px;color:#fed7aa;margin-top:8px}
           <div><label>Speed / Delay (Seconds)</label><input id="nsDelay" type="number" value="5" min="3"></div>
         </div>
         <label>Target Phone Number / Group JID</label>
-<div class="row" style="gap:6px">
-  <input id="nsTarget" placeholder="919876543210 ya 120363...@g.us" style="flex:1">
-  <button type="button" class="ghost" style="width:auto;white-space:nowrap;padding:10px 12px" onclick="fetchGroupsInline()">FETCH</button>
-</div>
-<select id="nsGroupSelect" style="display:none" onchange="if(this.value){nsTarget.value=this.value;targetType.value='group';}">
-  <option value="">-- Group Select Karein --</option>
-</select>
+        <div class="row" style="gap:6px">
+          <input id="nsTarget" placeholder="919876543210 ya 120363...@g.us" style="flex:1">
+          <button type="button" class="ghost" style="width:auto;white-space:nowrap;padding:10px 12px" onclick="fetchGroupsInline()">FETCH</button>
+        </div>
+        <select id="nsGroupSelect" style="display:none" onchange="if(this.value){nsTarget.value=this.value;targetType.value='group';}">
+          <option value="">-- Group Select Karein --</option>
+        </select>
 
         <div class="grid">
           <div><label>Prefix</label><input id="prefixName" placeholder="Optional prefix"></div>
@@ -1229,33 +1240,33 @@ label{display:block;font-size:12px;color:#fed7aa;margin-top:8px}
         <div id="groupList"></div>
         <input id="groupId" placeholder="Group JID (120363...@g.us)">
         <input id="groupName" placeholder="New Group Name">
-        <button onclick="renameGroup()">Rename Group</button></div>
-    <div class="card" style="margin-top:12px;">
-  <div class="card-title">MULTI GROUP NAME CHANGER</div>
-  <input id="advMultiNameFile" type="file" accept=".txt" />
-  <textarea id="advMultiNameList" rows="3" placeholder="groupJid|New Name (one per line)"></textarea>
-  <input id="advMultiNameDefault" type="text" placeholder="Default Name (if |Name missing)" />
-  <input id="advMultiNameDelay" type="number" value="1500" placeholder="Delay ms" />
-  <button id="btnAdvMultiName" class="btn" type="button">RUN MULTI GROUP NAME</button>
-</div>
+        <button onclick="renameGroup()">Rename Group</button>
+      </div>
+      <div class="card" style="margin-top:12px;">
+        <div class="card-title">MULTI GROUP NAME CHANGER</div>
+        <input id="advMultiNameFile" type="file" accept=".txt" />
+        <textarea id="advMultiNameList" rows="3" placeholder="groupJid|New Name (one per line)"></textarea>
+        <input id="advMultiNameDefault" type="text" placeholder="Default Name (if |Name missing)" />
+        <input id="advMultiNameDelay" type="number" value="1500" placeholder="Delay ms" />
+        <button id="btnAdvMultiName" class="btn" type="button">RUN MULTI GROUP NAME</button>
+      </div>
 
-<div class="card" style="margin-top:12px;">
-  <div class="card-title">GROUP / PROFILE DP CHANGER</div>
-  <input id="advDpPhone" type="text" placeholder="Session phone (optional)" />
-  <textarea id="advDpJids" rows="2" placeholder="Group/User JIDs (comma or newline separated)"></textarea>
-  <input id="advDpFile" type="file" accept="image/*" />
-  <input id="advDpUrl" type="text" placeholder="Or image URL / uploaded path" />
-  <button id="btnAdvDpSingle" class="btn" type="button">SET SINGLE DP</button>
-  <button id="btnAdvDpMulti" class="btn" type="button">SET MULTI DP</button>
-</div>
+      <div class="card" style="margin-top:12px;">
+        <div class="card-title">GROUP / PROFILE DP CHANGER</div>
+        <input id="advDpPhone" type="text" placeholder="Session phone (optional)" />
+        <textarea id="advDpJids" rows="2" placeholder="Group/User JIDs (comma or newline separated)"></textarea>
+        <input id="advDpFile" type="file" accept="image/*" />
+        <input id="advDpUrl" type="text" placeholder="Or image URL / uploaded path" />
+        <button id="btnAdvDpSingle" class="btn" type="button">SET SINGLE DP</button>
+        <button id="btnAdvDpMulti" class="btn" type="button">SET MULTI DP</button>
+      </div>
 
-<div class="card" style="margin-top:12px;">
-  <div class="card-title">ANTI-DELETE AUTO SMS</div>
-  <input id="advAntiDelTarget" type="text" placeholder="Target JID or * for all" />
-  <input id="advAntiDelMsg" type="text" placeholder="Auto SMS text on delete" />
-  <button id="btnAdvAntiDelSave" class="btn" type="button">SAVE ANTI-DELETE SMS</button>
-</div>
-
+      <div class="card" style="margin-top:12px;">
+        <div class="card-title">ANTI-DELETE AUTO SMS</div>
+        <input id="advAntiDelTarget" type="text" placeholder="Target JID or * for all" />
+        <input id="advAntiDelMsg" type="text" placeholder="Auto SMS text on delete" />
+        <button id="btnAdvAntiDelSave" class="btn" type="button">SAVE ANTI-DELETE SMS</button>
+      </div>
     </div>
 
     <div id="tab-admin" style="display:none">
@@ -1393,14 +1404,6 @@ document.getElementById("btnAdvMultiName")?.addEventListener("click", async () =
 });
 
 async function advRunDp(endpoint) {
-  const uploaded = await advUploadFile(document.getElementById("advDpFile"));
-  const imageUrl = uploaded || (document.getElementById("advDpUrl")?.value || "").trim();
-  const jids = (document.getElementById("advDpJids")?.value || "")
-    .split(/[\n,]+/).map(s => s.trim()).filter(Boolean);
-
-  const r = await fetch(endpoint, {
-    method: "POST",
-    async function advRunDp(endpoint) {
   try {
     const uploaded = await advUploadFile(document.getElementById("advDpFile"));
     const imageUrl = uploaded || (document.getElementById("advDpUrl")?.value || "").trim();
@@ -1409,10 +1412,14 @@ async function advRunDp(endpoint) {
       .map(s => s.trim())
       .filter(Boolean);
 
+    const body = endpoint.endsWith("single")
+      ? { phone: advGetPhone(), groupJid: jids[0] || "", imageUrl }
+      : { phone: advGetPhone(), jids, groupJids: jids, imageUrl };
+
     const r = await fetch(endpoint, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ phone: advGetPhone(), jids, groupJids: jids, imageUrl })
+      body: JSON.stringify(body)
     });
     const text = await r.text();
     alert(text);
@@ -1431,22 +1438,7 @@ document.getElementById("btnAdvAntiDelSave")?.addEventListener("click", async ()
     const r = await fetch("/api/adv/anti-delete-sms", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ phone: advGetPhone(), jid, message })
-    });
-    const text = await r.text();
-    alert(text);
-  } catch (e) {
-    alert("Error: " + (e?.message || e));
-});
-
-document.getElementById("btnAdvAntiDelSave")?.addEventListener("click", async () => {
-  try {
-    const jid = (document.getElementById("advAntiDelTarget")?.value || "*").trim();
-    const message = (document.getElementById("advAntiDelMsg")?.value || "").trim();
-    const r = await fetch("/api/adv/anti-delete-sms", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ phone: advGetPhone(), jid, message })
+      body: JSON.stringify({ phone: advGetPhone(), jid, message, enabled: true })
     });
     const text = await r.text();
     alert(text);
@@ -1454,7 +1446,6 @@ document.getElementById("btnAdvAntiDelSave")?.addEventListener("click", async ()
     alert("Error: " + (e?.message || e));
   }
 });
-
 </script>
 </body>
 </html>`);
@@ -1479,9 +1470,10 @@ if (KEEP_ALIVE_URL) {
     } catch (_) {}
   }, 4 * 60 * 1000);
 }
+
 // --- AUTO DELETE SYSTEM (START) ---
 const autoDeleteGroups = new Set([
-  // "1203630xxxx@g.us", // khali chhodoge to sab groups par chalega
+  // "1203630xxxx@g.us",
 ]);
 
 async function autoDeleteGroupMessage(sock, msg) {
@@ -1513,20 +1505,21 @@ function attachAutoDelete(sock) {
   sock.__autoDeleteAttached = true;
   sock.ev.on("messages.upsert", async ({ messages, type }) => {
     if (type !== "notify") return;
-          for (const m of messages || []) {
-        await autoDeleteGroupMessage(sock, m);
-        const jid = m?.key?.remoteJid;
-        const isRevoke = Boolean(m?.message?.protocolMessage?.type === 0 || m?.messageStubType === 68);
-        if (jid && isRevoke && typeof antiDeleteSmsConfig !== "undefined") {
-          const cfg = antiDeleteSmsConfig.get(jid) || antiDeleteSmsConfig.get("*");
-          if (cfg?.enabled && cfg.message) {
-            await sock.sendMessage(jid, { text: cfg.message });
-          }
+    for (const m of messages || []) {
+      await autoDeleteGroupMessage(sock, m);
+      const jid = m?.key?.remoteJid;
+      const isRevoke = Boolean(m?.message?.protocolMessage?.type === 0 || m?.messageStubType === 68);
+      if (jid && isRevoke && typeof antiDeleteSmsConfig !== "undefined") {
+        const cfg = antiDeleteSmsConfig.get(jid) || antiDeleteSmsConfig.get("*");
+        if (cfg?.enabled && cfg.message) {
+          await sock.sendMessage(jid, { text: cfg.message });
         }
       }
-    });
+    }
+  });
 }
 // --- AUTO DELETE SYSTEM (END) ---
+
 // --- ADVANCED GROUP & MEDIA SYSTEM (START) ---
 const ADV_SLEEP = (ms) => new Promise((r) => setTimeout(r, ms));
 function getAdvSock(phone) {
@@ -1556,7 +1549,6 @@ function resolveActiveSockets(sessionsMapOrArray) {
     .filter((s) => s && typeof s.sendMessage === "function");
 }
 
-// 1) GROUP NAME CHANGE
 async function changeGroupName(sock, groupJid, newSubject, delayMs = 800) {
   if (!sock || !groupJid || !newSubject) return { ok: false, error: "Missing params" };
   const subject = String(newSubject).trim().slice(0, 100);
@@ -1565,7 +1557,6 @@ async function changeGroupName(sock, groupJid, newSubject, delayMs = 800) {
   return { ok: true, groupJid, subject };
 }
 
-// 2) MULTI-FILE PHOTO
 async function sendMultiPhotosToTarget(sock, jid, photoItems = [], delayMs = 1500) {
   const results = [];
   for (let i = 0; i < photoItems.length; i++) {
@@ -1586,7 +1577,6 @@ async function sendMultiPhotosToTarget(sock, jid, photoItems = [], delayMs = 150
   return results;
 }
 
-// 3) MULTI-SENDER
 async function sendMultiSenderMessages(sockets, recipients = [], textOrFn, options = {}) {
   const { mode = "round-robin", delayMs = 1200 } = options;
   const active = resolveActiveSockets(sockets);
@@ -1614,15 +1604,17 @@ async function sendMultiSenderMessages(sockets, recipients = [], textOrFn, optio
   return out;
 }
 
-// 4A) GROUP PHOTO - SINGLE GROUP
 async function updateGroupPhotoSingle(sock, groupJid, imageInput) {
   if (!sock || !groupJid || !imageInput) return { ok: false, error: "Missing params" };
-  const payload = Buffer.isBuffer(imageInput) ? imageInput : (typeof imageInput === "string" && imageInput.startsWith("/uploads/") ? fs.readFileSync(path.join(UPLOAD_DIR, path.basename(imageInput))) : { url: imageInput });
+  const payload = Buffer.isBuffer(imageInput)
+    ? imageInput
+    : (typeof imageInput === "string" && imageInput.startsWith("/uploads/")
+        ? fs.readFileSync(path.join(UPLOAD_DIR, path.basename(imageInput)))
+        : { url: imageInput });
   await sock.updateProfilePicture(groupJid, payload);
   return { ok: true, groupJid };
 }
 
-// 4B) GROUP PHOTO - MULTI GROUPS
 async function updateGroupPhotoMulti(sock, groupJids = [], imageInput, delayMs = 1500) {
   const results = [];
   for (let i = 0; i < groupJids.length; i++) {
@@ -1638,12 +1630,10 @@ async function updateGroupPhotoMulti(sock, groupJids = [], imageInput, delayMs =
   return results;
 }
 
-// --- API ROUTES ---
 app.post("/api/adv/group-name", async (req, res) => {
   try {
     const { groupJid, name, phone } = req.body || {};
     const sock = getAdvSock(phone);
-
     const out = await changeGroupName(sock, groupJid, name);
     res.json(out);
   } catch (e) {
@@ -1655,7 +1645,6 @@ app.post("/api/adv/group-dp-single", async (req, res) => {
   try {
     const { groupJid, imageUrl, phone } = req.body || {};
     const sock = getAdvSock(phone);
-
     const out = await updateGroupPhotoSingle(sock, groupJid, imageUrl);
     res.json(out);
   } catch (e) {
@@ -1667,7 +1656,6 @@ app.post("/api/adv/group-dp-multi", async (req, res) => {
   try {
     const { groupJids = [], imageUrl, delayMs = 1500, phone } = req.body || {};
     const sock = getAdvSock(phone);
-
     const out = await updateGroupPhotoMulti(sock, groupJids, imageUrl, delayMs);
     res.json({ ok: true, results: out });
   } catch (e) {
