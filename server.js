@@ -154,6 +154,7 @@ app.use("/api", (req, res, next) => {
     req.path === "/monitor" ||
     req.path === "/auth/request" ||
     req.path === "/auth/status" ||
+    req.path === "/auth/verify" ||
     req.path === "/admin/login" ||
     req.path.startsWith("/admin/")
   ) {
@@ -284,6 +285,14 @@ app.get("/api/auth/status", (req, res) => {
   const entry = approvalStore.users[phone];
   if (!entry) return res.json({ ok: true, status: "NONE" });
   res.json({ ok: true, status: entry.status, phone: entry.phone, name: entry.name });
+});
+
+app.post("/api/auth/verify", (req, res) => {
+  const approvedUser = getApprovedUser(req);
+  if (!approvedUser) {
+    return res.status(403).json({ ok: false, error: "Invalid or unapproved user token" });
+  }
+  res.json({ ok: true, phone: approvedUser.phone, name: approvedUser.name });
 });
 
 app.get("/api/admin/users", (req, res) => {
@@ -630,185 +639,222 @@ app.get(["/", "/dashboard"], (req, res) => {
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>🚩💥AASHIQ HATELA💥🚩</title>
 <style>
-body{margin:0;background:#090d16;color:#e6edf7;font-family:system-ui,sans-serif;padding:14px 14px 78px}
-.card{background:#121a2b;border:1px solid #22304d;border-radius:14px;padding:14px;margin-bottom:12px}
+:root{--bg-fire:radial-gradient(circle at 75% 20%,rgba(255,145,0,.34),rgba(190,45,0,.26) 38%,rgba(12,10,16,.96) 76%),linear-gradient(160deg,#1a0c08 0%,#09090d 65%)}
+body{margin:0;background:var(--bg-fire);color:#f3f4f6;font-family:system-ui,sans-serif;padding:14px 14px 82px;min-height:100vh}
+.gate{position:fixed;inset:0;z-index:999;overflow-y:auto;padding:16px;background:var(--bg-fire)}
+.gate-box{max-width:520px;margin:0 auto}
+.hero{position:relative;border-radius:18px;overflow:hidden;border:2px solid rgba(255,138,0,.55);box-shadow:0 14px 36px rgba(255,80,0,.28);margin-bottom:14px;background:#1a0d08}
+.hero img{width:100%;height:300px;object-fit:cover;object-position:center 20%;display:block}
+.hero-overlay{position:absolute;inset:0;background:linear-gradient(180deg,rgba(0,0,0,.15) 0%,rgba(14,7,5,.88) 100%);display:flex;flex-direction:column;justify-content:flex-end;padding:14px}
+.card{background:rgba(20,14,15,.88);backdrop-filter:blur(8px);border:1px solid rgba(255,130,0,.32);border-radius:14px;padding:14px;margin-bottom:12px}
 .row{display:flex;justify-content:space-between;align-items:center;gap:8px}
 .grid{display:grid;grid-template-columns:1fr 1fr;gap:10px}
-.badge{padding:5px 10px;border-radius:999px;background:#16382c;color:#4ade80;font-size:12px;font-weight:700}
-input,textarea,select,button{width:100%;box-sizing:border-box;margin-top:8px;padding:10px;border-radius:10px;border:1px solid #2b3c5e;background:#0c1220;color:#fff}
-button{background:#2563eb;border:none;font-weight:700;cursor:pointer}
-button.success{background:#10b981}
-button.danger{background:#dc2626}
-.code{font-size:24px;letter-spacing:4px;font-weight:800;color:#38bdf8;text-align:center;padding:8px}
-.nav{position:fixed;left:0;right:0;bottom:0;background:#0d1322;border-top:1px solid #22304d;display:grid;grid-template-columns:repeat(5,1fr)}
-.nav button{margin:0;border-radius:0;background:none;padding:12px 2px;font-size:11px;color:#94a3b8}
-.nav button.active{color:#38bdf8;background:#131d33}
-.log{font-size:12px;border-bottom:1px solid #1d2942;padding:6px 0;word-break:break-word}
-.grp{padding:8px;border:1px solid #22304d;border-radius:10px;margin-top:8px;font-size:13px;cursor:pointer}
-label{display:block;font-size:12px;color:#94a3b8;margin-top:8px}
-.avatar{width:64px;height:64px;border-radius:999px;object-fit:cover;border:2px solid #38bdf8;flex-shrink:0}
+.badge{padding:5px 10px;border-radius:999px;background:#2b150c;color:#fb923c;border:1px solid rgba(251,146,60,.4);font-size:12px;font-weight:700}
+input,textarea,select,button{width:100%;box-sizing:border-box;margin-top:8px;padding:10px;border-radius:10px;border:1px solid rgba(255,140,0,.35);background:rgba(10,9,13,.9);color:#fff}
+button{background:linear-gradient(90deg,#ea580c,#f97316);border:none;font-weight:700;cursor:pointer}
+button.success{background:linear-gradient(90deg,#15803d,#22c55e)}
+button.danger{background:linear-gradient(90deg,#991b1b,#dc2626)}
+button.ghost{background:rgba(255,255,255,.08);border:1px solid rgba(255,140,0,.35)}
+.code{font-size:24px;letter-spacing:4px;font-weight:800;color:#fdba74;text-align:center;padding:8px}
+.nav{position:fixed;left:0;right:0;bottom:0;background:rgba(14,10,12,.95);border-top:1px solid rgba(255,130,0,.35);display:grid;grid-template-columns:repeat(5,1fr)}
+.nav button{margin:0;border-radius:0;background:none;padding:12px 2px;font-size:11px;color:#cbd5e1}
+.nav button.active{color:#fb923c;background:rgba(249,115,22,.16)}
+.log{font-size:12px;border-bottom:1px solid rgba(255,130,0,.16);padding:6px 0;word-break:break-word}
+.grp{padding:8px;border:1px solid rgba(255,130,0,.3);border-radius:10px;margin-top:8px;font-size:13px;cursor:pointer}
+label{display:block;font-size:12px;color:#fed7aa;margin-top:8px}
+.avatar{width:68px;height:68px;border-radius:999px;object-fit:cover;border:2px solid #fb923c;flex-shrink:0}
 </style>
 </head>
 <body>
-  <div class="card row">
-    <div><b>🚩💥AASHIQ HATELA💥🚩</b><div id="phone" style="font-size:12px;color:#94a3b8">No session</div></div>
-    <span id="status" class="badge">CHECKING</span>
-  </div>
-
-  <div id="tab-monitor">
-    <div class="grid">
-      <div class="card"><div style="font-size:11px;color:#94a3b8">UPTIME</div><b id="uptime">00:00:00</b></div>
-      <div class="card"><div style="font-size:11px;color:#94a3b8">CPU / RAM</div><b id="cpuram">0% / 0MB</b></div>
-      <div class="card"><div style="font-size:11px;color:#94a3b8">SENT</div><b id="sent">0</b></div>
-      <div class="card"><div style="font-size:11px;color:#94a3b8">IMAGES</div><b id="images">0</b></div>
-    </div>
-    <div class="card">
-      <b>LIVE LOGS</b>
-      <button class="danger" onclick="clearLogs()">CLEAR LOGS</button>
-      <div id="logs"></div>
-    </div>
-  </div>
-
-  <div id="tab-sessions" style="display:none">
-    <div class="card">
-      <b>PAIRING CODE (8-DIGIT / WA CODE)</b>
-      <input id="panelToken" type="password" placeholder="Optional PANEL_TOKEN (if set)">
-      <input id="pairPhone" placeholder="917084856843">
-      <button onclick="requestPair()">GET PAIRING CODE</button>
-      <div id="pairCode" class="code">--------</div>
-    </div>
-    <div class="card">
-      <b>PROFILE NAME CHANGER</b>
-      <input id="profileName" placeholder="New WhatsApp profile name">
-      <button onclick="renameProfile()">UPDATE PROFILE NAME</button>
-    </div>
-  </div>
-
-  <div id="tab-sender" style="display:none">
-    <div class="card">
-      <b>NON-STOP TXT & MESSAGE SENDER</b>
-      <label>Active WhatsApp Session</label>
-      <select id="sessionSelect"><option value="current">Current Session</option></select>
-      <div class="grid">
-        <div>
-          <label>Target Type</label>
-          <select id="targetType">
-            <option value="single">Single Number</option>
-            <option value="group">Group JID (@g.us)</option>
-          </select>
-        </div>
-        <div>
-          <label>Speed / Delay (Seconds)</label>
-          <input id="nsDelay" type="number" value="5" min="1">
+  <!-- OUTER APPROVAL / ADMIN LOCK GATE -->
+  <div id="gate" class="gate">
+    <div class="gate-box">
+      <div class="hero">
+        <img
+          src="/public/admin-banner.jpg"
+          alt="AASHIQ HATELA"
+          onerror="this.src='/public/admin-avatar.jpg';this.onerror=function(){this.style.display='none';}"
+        >
+        <div class="hero-overlay">
+          <div style="font-size:11px;letter-spacing:1.5px;color:#fdba74;font-weight:700">LOCKED GATE • APPROVAL REQUIRED</div>
+          <div style="font-size:20px;font-weight:900">🚩💥AASHIQ HATELA💥🚩</div>
         </div>
       </div>
-      <label>Target Phone Number / Group JID</label>
-      <input id="nsTarget" placeholder="919876543210 ya 120363...@g.us">
+
+      <div class="card">
+        <b>USER ACCESS (REQUEST / TOKEN LOGIN)</b>
+        <input id="gateName" placeholder="Aapka naam">
+        <input id="gatePhone" placeholder="Phone / ID (e.g. 919876543210)">
+        <button class="ghost" onclick="gateRequestAccess()">REQUEST APPROVAL</button>
+        <button class="ghost" onclick="gateCheckStatus()">CHECK STATUS</button>
+        <input id="gateToken" type="password" placeholder="Approved User Token (Admin se milega)">
+        <button class="success" onclick="gateVerifyToken()">UNLOCK WITH USER TOKEN</button>
+        <div id="gateMsg" style="font-size:12px;color:#fed7aa;margin-top:8px"></div>
+      </div>
+
+      <div class="card">
+        <b>ADMIN LOGIN</b>
+        <input id="gateAdminUser" placeholder="Admin ID (AASHIQ)">
+        <input id="gateAdminPass" type="password" placeholder="Admin Password">
+        <button onclick="gateAdminLogin()">ADMIN LOGIN & ENTER PANEL</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- MAIN PANEL (HIDDEN UNTIL APPROVED OR ADMIN LOGIN) -->
+  <div id="appShell" style="display:none">
+    <div class="card row">
+      <div><b>🚩💥AASHIQ HATELA💥🚩</b><div id="phone" style="font-size:12px;color:#fed7aa">No session</div></div>
+      <span id="status" class="badge">CHECKING</span>
+    </div>
+
+    <div id="tab-monitor">
       <div class="grid">
-        <div>
-          <label>Prefix (Message se pehle)</label>
-          <input id="prefixName" placeholder="Optional prefix">
+        <div class="card"><div style="font-size:11px;color:#fed7aa">UPTIME</div><b id="uptime">00:00:00</b></div>
+        <div class="card"><div style="font-size:11px;color:#fed7aa">CPU / RAM</div><b id="cpuram">0% / 0MB</b></div>
+        <div class="card"><div style="font-size:11px;color:#fed7aa">SENT</div><b id="sent">0</b></div>
+        <div class="card"><div style="font-size:11px;color:#fed7aa">IMAGES</div><b id="images">0</b></div>
+      </div>
+      <div class="card">
+        <b>LIVE LOGS</b>
+        <button class="danger" onclick="clearLogs()">CLEAR LOGS</button>
+        <div id="logs"></div>
+      </div>
+    </div>
+
+    <div id="tab-sessions" style="display:none">
+      <div class="card">
+        <b>PAIRING CODE (8-DIGIT / WA CODE)</b>
+        <input id="panelToken" type="password" placeholder="Optional PANEL_TOKEN (if set)">
+        <input id="pairPhone" placeholder="917084856843">
+        <button onclick="requestPair()">GET PAIRING CODE</button>
+        <div id="pairCode" class="code">--------</div>
+      </div>
+      <div class="card">
+        <b>PROFILE NAME CHANGER</b>
+        <input id="profileName" placeholder="New WhatsApp profile name">
+        <button onclick="renameProfile()">UPDATE PROFILE NAME</button>
+      </div>
+    </div>
+
+    <div id="tab-sender" style="display:none">
+      <div class="card">
+        <b>NON-STOP TXT & MESSAGE SENDER</b>
+        <label>Active WhatsApp Session</label>
+        <select id="sessionSelect"><option value="current">Current Session</option></select>
+        <div class="grid">
+          <div>
+            <label>Target Type</label>
+            <select id="targetType">
+              <option value="single">Single Number</option>
+              <option value="group">Group JID (@g.us)</option>
+            </select>
+          </div>
+          <div>
+            <label>Speed / Delay (Seconds)</label>
+            <input id="nsDelay" type="number" value="5" min="1">
+          </div>
         </div>
+        <label>Target Phone Number / Group JID</label>
+        <input id="nsTarget" placeholder="919876543210 ya 120363...@g.us">
+        <div class="grid">
+          <div>
+            <label>Prefix (Message se pehle)</label>
+            <input id="prefixName" placeholder="Optional prefix">
+          </div>
+          <div>
+            <label>Suffix (Message ke baad)</label>
+            <input id="suffixName" placeholder="Optional suffix">
+          </div>
+        </div>
+        <label>Mention Numbers (Comma lagakar, optional)</label>
+        <input id="mentionNums" placeholder="919811111111, 919822222222">
+        <label>Upload .TXT File (Har line ek message banegi)</label>
+        <input type="file" accept=".txt" onchange="uploadMsgTxt(this)">
+        <label>Ya Direct Messages Likhein (Har line alag message)</label>
+        <textarea id="msgLines" rows="4" placeholder="Line 1&#10;Line 2&#10;Line 3"></textarea>
+        <label>Image (optional)</label>
+        <input type="file" accept="image/*" onchange="uploadImg(this)">
+        <input id="imageUrl" placeholder="Uploaded image URL (auto-filled)">
+        <label>Repeat Cycles</label>
+        <input id="nsRepeat" type="number" value="1" min="1">
+        <button class="success" onclick="startNonStop()">START NON-STOP SENDER</button>
+        <button class="danger" onclick="stopNonStop()">STOP TASK</button>
+      </div>
+
+      <div class="card">
+        <b>BULK TARGET SENDER (.TXT NUMBERS)</b>
+        <input type="file" accept=".txt" onchange="uploadTxt(this)">
+        <textarea id="targets" rows="3" placeholder="Numbers or group JIDs (one per line)"></textarea>
+        <textarea id="msg" rows="2" placeholder="Message / Caption"></textarea>
+        <div class="grid">
+          <input id="delaySec" type="number" value="2" placeholder="Delay (sec)">
+          <input id="repeatCount" type="number" value="1" placeholder="Repeat">
+        </div>
+        <button onclick="sendBulk()">START BULK SENDING</button>
+      </div>
+
+      <div class="card">
+        <b>SPAM / REPORT ACTION</b>
+        <input id="reportTarget" placeholder="Target number or group JID">
+        <div class="grid">
+          <input id="reportCount" type="number" value="3">
+          <input id="reportDelay" type="number" value="1">
+        </div>
+        <button class="danger" onclick="sendReport()">RUN REPORT / SPAM</button>
+      </div>
+    </div>
+
+    <div id="tab-group" style="display:none">
+      <div class="card">
+        <b>GROUP FETCH & NAME CHANGER</b>
+        <button onclick="fetchGroups()">FETCH GROUPS</button>
+        <div id="groupList"></div>
+        <input id="groupId" placeholder="Group JID (120363...@g.us)">
+        <input id="groupName" placeholder="New Group Name">
+        <button onclick="renameGroup()">CHANGE GROUP NAME</button>
+      </div>
+    </div>
+
+    <div id="tab-admin" style="display:none">
+      <div class="card row" style="justify-content:flex-start;gap:12px">
+        <img
+          class="avatar"
+          src="/public/admin-banner.jpg"
+          alt="AASHIQ HATELA"
+          onerror="this.src='/public/admin-avatar.jpg';this.onerror=function(){this.style.display='none';}"
+        >
         <div>
-          <label>Suffix (Message ke baad)</label>
-          <input id="suffixName" placeholder="Optional suffix">
+          <b>🚩💥AASHIQ HATELA💥🚩</b>
+          <div style="font-size:12px;color:#fed7aa">Admin Approval Control</div>
         </div>
       </div>
-      <label>Mention Numbers (Comma lagakar, optional)</label>
-      <input id="mentionNums" placeholder="919811111111, 919822222222">
-      <label>Upload .TXT File (Har line ek message banegi)</label>
-      <input type="file" accept=".txt" onchange="uploadMsgTxt(this)">
-      <label>Ya Direct Messages Likhein (Har line alag message)</label>
-      <textarea id="msgLines" rows="4" placeholder="Line 1&#10;Line 2&#10;Line 3"></textarea>
-      <label>Image (optional)</label>
-      <input type="file" accept="image/*" onchange="uploadImg(this)">
-      <input id="imageUrl" placeholder="Uploaded image URL (auto-filled)">
-      <label>Repeat Cycles</label>
-      <input id="nsRepeat" type="number" value="1" min="1">
-      <button class="success" onclick="startNonStop()">START NON-STOP SENDER</button>
-      <button class="danger" onclick="stopNonStop()">STOP TASK</button>
-    </div>
 
-    <div class="card">
-      <b>BULK TARGET SENDER (.TXT NUMBERS)</b>
-      <input type="file" accept=".txt" onchange="uploadTxt(this)">
-      <textarea id="targets" rows="3" placeholder="Numbers or group JIDs (one per line)"></textarea>
-      <textarea id="msg" rows="2" placeholder="Message / Caption"></textarea>
-      <div class="grid">
-        <input id="delaySec" type="number" value="2" placeholder="Delay (sec)">
-        <input id="repeatCount" type="number" value="1" placeholder="Repeat">
-      </div>
-      <button onclick="sendBulk()">START BULK SENDING</button>
-    </div>
-
-    <div class="card">
-      <b>SPAM / REPORT ACTION</b>
-      <input id="reportTarget" placeholder="Target number or group JID">
-      <div class="grid">
-        <input id="reportCount" type="number" value="3">
-        <input id="reportDelay" type="number" value="1">
-      </div>
-      <button class="danger" onclick="sendReport()">RUN REPORT / SPAM</button>
-    </div>
-  </div>
-
-  <div id="tab-group" style="display:none">
-    <div class="card">
-      <b>GROUP FETCH & NAME CHANGER</b>
-      <button onclick="fetchGroups()">FETCH GROUPS</button>
-      <div id="groupList"></div>
-      <input id="groupId" placeholder="Group JID (120363...@g.us)">
-      <input id="groupName" placeholder="New Group Name">
-      <button onclick="renameGroup()">CHANGE GROUP NAME</button>
-    </div>
-  </div>
-
-  <div id="tab-admin" style="display:none">
-    <div class="card row" style="justify-content:flex-start;gap:12px">
-      <img
-        id="adminAvatar"
-        class="avatar"
-        src="/public/admin-avatar.jpg"
-        alt="AASHIQ HATELA"
-        onerror="this.src='/uploads/admin-avatar.jpg';this.onerror=function(){this.style.display='none';}"
-      >
-      <div>
-        <b>🚩💥AASHIQ HATELA💥🚩</b>
-        <div style="font-size:12px;color:#94a3b8">Admin Approval Control</div>
+      <div class="card">
+        <b>ADMIN APPROVAL PANEL</b>
+        <button class="success" onclick="loadAdminUsers()">LOAD REQUESTS</button>
+        <button class="danger" onclick="lockPanel()">LOCK / LOGOUT</button>
+        <div id="adminUsers"></div>
       </div>
     </div>
 
-    <div class="card">
-      <b>USER ACCESS REQUEST (PENDING APPROVAL)</b>
-      <input id="reqName" placeholder="Aapka naam">
-      <input id="reqPhone" placeholder="Phone / ID (e.g. 919876543210)">
-      <button onclick="requestAccess()">REQUEST APPROVAL</button>
-      <input id="userToken" type="password" placeholder="Approved User Token (Admin se milega)">
-      <div id="reqStatus" style="font-size:12px;color:#94a3b8;margin-top:6px"></div>
+    <div class="nav">
+      <button class="active" onclick="showTab('monitor',this)">MONITOR</button>
+      <button onclick="showTab('sessions',this)">PAIR</button>
+      <button onclick="showTab('sender',this)">SENDER</button>
+      <button onclick="showTab('group',this)">GROUP</button>
+      <button onclick="showTab('admin',this)">ADMIN</button>
     </div>
-
-    <div class="card">
-      <b>ADMIN LOGIN & APPROVAL PANEL</b>
-      <input id="adminUser" placeholder="Admin ID (AASHIQ)">
-      <input id="adminPass" type="password" placeholder="Admin Password">
-      <button onclick="adminLogin()">LOGIN ADMIN</button>
-      <button class="success" onclick="loadAdminUsers()">LOAD REQUESTS</button>
-      <div id="adminAuthStatus" style="font-size:12px;color:#94a3b8;margin-top:6px"></div>
-      <div id="adminUsers"></div>
-    </div>
-  </div>
-
-  <div class="nav">
-    <button class="active" onclick="showTab('monitor',this)">MONITOR</button>
-    <button onclick="showTab('sessions',this)">PAIR</button>
-    <button onclick="showTab('sender',this)">SENDER</button>
-    <button onclick="showTab('group',this)">GROUP</button>
-    <button onclick="showTab('admin',this)">ADMIN</button>
   </div>
 
 <script>
 let lastTaskId = "";
-let adminLoggedIn = false;
+let authState = {
+  userToken: sessionStorage.getItem("userToken") || "",
+  adminUser: sessionStorage.getItem("adminUser") || "",
+  adminPass: sessionStorage.getItem("adminPass") || "",
+  isAdmin: false
+};
 
 function escapeHtml(s){
   return String(s||"").replace(/[&<>"']/g,m=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[m]));
@@ -816,16 +862,67 @@ function escapeHtml(s){
 function apiHeaders(extra={}){
   const h = Object.assign({}, extra);
   const t = typeof panelToken !== "undefined" ? panelToken.value.trim() : "";
-  const u = typeof userToken !== "undefined" ? userToken.value.trim() : "";
-  const au = typeof adminUser !== "undefined" ? adminUser.value.trim() : "";
-  const ap = typeof adminPass !== "undefined" ? adminPass.value.trim() : "";
   if(t) h["x-panel-token"] = t;
-  if(u) h["x-user-token"] = u;
-  if(au && ap){
-    h["x-admin-user"] = au;
-    h["x-admin-pass"] = ap;
+  if(authState.userToken) h["x-user-token"] = authState.userToken;
+  if(authState.adminUser && authState.adminPass){
+    h["x-admin-user"] = authState.adminUser;
+    h["x-admin-pass"] = authState.adminPass;
   }
   return h;
+}
+function unlockPanel(isAdmin){
+  authState.isAdmin = Boolean(isAdmin);
+  document.getElementById("gate").style.display = "none";
+  document.getElementById("appShell").style.display = "block";
+  if(isAdmin) loadAdminUsers();
+}
+function lockPanel(){
+  sessionStorage.removeItem("userToken");
+  sessionStorage.removeItem("adminUser");
+  sessionStorage.removeItem("adminPass");
+  authState = { userToken:"", adminUser:"", adminPass:"", isAdmin:false };
+  document.getElementById("appShell").style.display = "none";
+  document.getElementById("gate").style.display = "block";
+}
+async function gateRequestAccess(){
+  const r = await fetch("/api/auth/request",{
+    method:"POST",
+    headers:{"Content-Type":"application/json"},
+    body:JSON.stringify({name:gateName.value,phone:gatePhone.value})
+  });
+  const d = await r.json();
+  gateMsg.textContent = d.message || d.error || "";
+}
+async function gateCheckStatus(){
+  const r = await fetch("/api/auth/status?phone="+encodeURIComponent(gatePhone.value));
+  const d = await r.json();
+  gateMsg.textContent = "Status: " + (d.status || "NONE");
+}
+async function gateVerifyToken(){
+  const tok = gateToken.value.trim();
+  if(!tok) return alert("User token daalein");
+  const r = await fetch("/api/auth/verify",{method:"POST",headers:{"x-user-token":tok}});
+  const d = await r.json();
+  if(!d.ok) return alert(d.error || "Invalid token");
+  authState.userToken = tok;
+  sessionStorage.setItem("userToken", tok);
+  unlockPanel(false);
+}
+async function gateAdminLogin(){
+  const u = gateAdminUser.value.trim();
+  const p = gateAdminPass.value.trim();
+  const r = await fetch("/api/admin/login",{
+    method:"POST",
+    headers:{"Content-Type":"application/json"},
+    body:JSON.stringify({username:u,password:p})
+  });
+  const d = await r.json();
+  if(!d.ok) return alert(d.error || "Invalid admin login");
+  authState.adminUser = u;
+  authState.adminPass = p;
+  sessionStorage.setItem("adminUser", u);
+  sessionStorage.setItem("adminPass", p);
+  unlockPanel(true);
 }
 function showTab(name, el){
   ["monitor","sessions","sender","group","admin"].forEach(t=>{
@@ -833,6 +930,7 @@ function showTab(name, el){
   });
   document.querySelectorAll(".nav button").forEach(b=>b.classList.remove("active"));
   if(el) el.classList.add("active");
+  if(name==="admin" && authState.isAdmin) loadAdminUsers();
 }
 async function refresh(){
   try{
@@ -848,31 +946,6 @@ async function refresh(){
     if(d.pairingCode) pairCode.textContent = d.pairingCode;
     logs.innerHTML = d.logs.map(l=>'<div class="log">['+escapeHtml(l.level)+'] '+escapeHtml(l.message)+'</div>').join("");
   }catch(e){ status.textContent = "OFFLINE"; }
-}
-async function adminLogin(){
-  const r = await fetch("/api/admin/login",{
-    method:"POST",
-    headers:{"Content-Type":"application/json"},
-    body:JSON.stringify({username:adminUser.value.trim(),password:adminPass.value.trim()})
-  });
-  const d = await r.json();
-  if(!d.ok){
-    adminLoggedIn = false;
-    adminAuthStatus.textContent = d.error || "Login failed";
-    return alert(d.error || "Login failed");
-  }
-  adminLoggedIn = true;
-  adminAuthStatus.textContent = "Logged in as " + d.admin;
-  loadAdminUsers();
-}
-async function requestAccess(){
-  const r = await fetch("/api/auth/request",{
-    method:"POST",
-    headers:{"Content-Type":"application/json"},
-    body:JSON.stringify({name:reqName.value,phone:reqPhone.value})
-  });
-  const d = await r.json();
-  reqStatus.textContent = d.message || d.error || "";
 }
 async function loadAdminUsers(){
   const r = await fetch("/api/admin/users",{headers:apiHeaders()});
@@ -991,7 +1064,20 @@ async function renameProfile(){
   alert(d.ok ? "Profile name updated" : d.error);
 }
 async function clearLogs(){ await fetch("/api/logs/clear",{method:"POST",headers:apiHeaders()}); refresh(); }
-refresh(); setInterval(refresh, 3000);
+
+(async function init(){
+  if(authState.adminUser && authState.adminPass){
+    const r = await fetch("/api/admin/login",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({username:authState.adminUser,password:authState.adminPass})});
+    const d = await r.json();
+    if(d.ok) unlockPanel(true);
+  } else if(authState.userToken){
+    const r = await fetch("/api/auth/verify",{method:"POST",headers:{"x-user-token":authState.userToken}});
+    const d = await r.json();
+    if(d.ok) unlockPanel(false);
+  }
+  refresh();
+  setInterval(refresh, 3000);
+})();
 </script>
 </body>
 </html>`);
