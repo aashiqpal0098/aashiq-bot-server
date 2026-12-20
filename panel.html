@@ -28,6 +28,12 @@ button.ghost{background:rgba(255,255,255,.08);border:1px solid rgba(255,140,0,.3
 .grp{padding:8px;border:1px solid rgba(255,130,0,.3);border-radius:10px;margin-top:8px;font-size:13px;cursor:pointer}
 label{display:block;font-size:12px;color:#fed7aa;margin-top:8px}
 .avatar{width:68px;height:68px;border-radius:999px;object-fit:contain;background:#0b080a;border:2px solid #fb923c;flex-shrink:0}
+.live-feed-box{border:1.5px solid rgba(255,138,0,.55);border-radius:12px;padding:10px;background:rgba(10,8,12,.72);max-height:360px;overflow-y:auto;margin-top:8px}
+.live-entry{border:1px solid rgba(255,140,0,.35);border-left:4px solid #f97316;border-radius:10px;padding:9px 11px;margin-bottom:9px;background:rgba(28,16,12,.82);font-size:12px}
+.live-entry:last-child{margin-bottom:0}
+.live-meta{display:flex;justify-content:space-between;gap:8px;color:#fdba74;font-weight:700;font-size:11px;margin-bottom:4px}
+.live-route{color:#fff;font-weight:700;margin-bottom:4px;word-break:break-word}
+.live-sms{border-top:1px dashed rgba(255,150,80,.28);padding-top:5px;margin-top:5px;color:#fed7aa;white-space:pre-wrap;word-break:break-word}
 </style>
 </head>
 <body>
@@ -96,16 +102,16 @@ label{display:block;font-size:12px;color:#fed7aa;margin-top:8px}
         <div id="liveUsersList"></div>
       </div>
       <div class="card">
-        <b>KIS NUMBER / GROUP PAR TARGET KIYA GAYA</b>
-        <div id="liveTargetsList"></div>
+        <b>KON KISKO TARGET KAR RAHA & KYA SMS BHEJ RAHA</b>
+        <div id="liveTargetsList" class="live-feed-box"></div>
       </div>
       <div class="card">
         <div class="row">
           <b>LIVE TARGET & SERVER LOG</b>
           <button type="button" class="danger" style="width:auto;padding:6px 10px" onclick="clearLiveUsageLogs()">CLEAR</button>
         </div>
-        <input id="liveLogFilter" placeholder="Filter by number, JID, user ya mode..." oninput="renderLiveUsagePanel()">
-        <div id="liveUsageLogs"></div>
+        <input id="liveLogFilter" placeholder="Filter by number, JID, user, SMS ya mode..." oninput="renderLiveUsagePanel()">
+        <div id="liveUsageLogs" class="live-feed-box"></div>
       </div>
     </div>
 
@@ -312,7 +318,7 @@ async function gateCheckAndEnter(){ const phone=(gatePhone.value||localStorage.g
 async function gateAdminLogin(){ const r=await fetch("/api/admin/login",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({username:gateAdminUser.value.trim(),password:gateAdminPass.value.trim()})}); const d=await r.json(); if(!d.ok) return alert(d.error||"Invalid admin login"); unlockPanel("ADMIN"); }
 function showTab(name,el){ if(name==="admin" && currentRole!=="ADMIN") return alert("Admin only"); ["monitor","live","sessions","sender","group","admin"].forEach(t=>document.getElementById("tab-"+t).style.display=t===name?"block":"none"); document.querySelectorAll(".nav button").forEach(b=>b.classList.remove("active")); if(el) el.classList.add("active"); if(name==="admin" && currentRole==="ADMIN") loadAdminUsers(); if(name==="live") refreshServerLivePanel(); }
 
-function recordTargetUsage(mode, sessionPhone, target, repeat) {
+function recordTargetUsage(mode, sessionPhone, target, repeat, message = "") {
   const actor = currentRole === "ADMIN" ? "ADMIN" : (localStorage.getItem("reqPhone") || "USER");
   const entry = {
     time: new Date().toLocaleTimeString(),
@@ -320,6 +326,7 @@ function recordTargetUsage(mode, sessionPhone, target, repeat) {
     actor,
     sessionPhone: sessionPhone || "current",
     target: String(target || "").trim(),
+    message: String(message || "").trim().slice(0, 180),
     repeat
   };
   localTargetHistory.unshift(entry);
@@ -358,21 +365,46 @@ function renderLiveUsagePanel() {
       : `<div class="log">Admin login karne par approved users ki full list dikhegi.</div>`;
   }
 
+  const taskCards = tasks.map(t => ({
+    time: "LIVE",
+    mode: t.running ? "RUNNING" : "DONE",
+    actor: t.actor || "SERVER",
+    sessionPhone: t.sessionPhone || "current",
+    target: t.target || `${t.targets || 0} targets`,
+    message: String(t.lastMessage || t.message || (t.imageUrl ? "[IMAGE]" : "") || `sent:${t.sent || 0}, fail:${t.failed || 0}`),
+    repeat: t.repeatCount ?? "INF"
+  }));
+
+  const cards = [...localTargetHistory, ...taskCards].filter(item => {
+    if (!q) return true;
+    const hay = `${item.actor} ${item.sessionPhone} ${item.target} ${item.message} ${item.mode}`.toLowerCase();
+    return hay.includes(q);
+  });
+
   const targetsBox = document.getElementById("liveTargetsList");
-  const taskTargets = tasks.map(t => `${t.target || "(bulk)"} [${t.sessionPhone || "-"}] — sent:${t.sent || 0}, fail:${t.failed || 0}, ${t.running ? "RUNNING" : "DONE"}`);
-  const histTargets = localTargetHistory.map(h => `${h.target} (${h.mode}, sess:${h.sessionPhone}, by:${h.actor}, ${h.time})`);
-  const combinedTargets = [...new Set([...taskTargets, ...histTargets])];
-  targetsBox.innerHTML = combinedTargets.length
-    ? combinedTargets.slice(0, 25).map(t => `<div class="log">${escapeHtml(t)}</div>`).join("")
-    : `<div class="log">Abhi tak koi target record nahi hua.</div>`;
+  targetsBox.innerHTML = cards.length
+    ? cards.slice(0, 25).map(item =>
+        `<div class="live-entry">` +
+          `<div class="live-meta"><span>${escapeHtml(item.mode)} • ${escapeHtml(item.time)}</span><span>REP: ${escapeHtml(item.repeat)}</span></div>` +
+          `<div class="live-route">KON: ${escapeHtml(item.actor)} (${escapeHtml(item.sessionPhone)}) → TARGET: ${escapeHtml(item.target)}</div>` +
+          `<div class="live-sms">SMS: ${escapeHtml(item.message || "—")}</div>` +
+        `</div>`
+      ).join("")
+    : `<div class="live-entry"><div class="live-route">Abhi tak koi active target nahi hai.</div></div>`;
 
   const logLines = [
-    ...localTargetHistory.map(h => `[${h.time}] [${h.actor}] ${h.mode} -> ${h.target} (sess:${h.sessionPhone}, rep:${h.repeat})`),
-    ...logs.map(l => `[${l.level}] ${l.message}`)
+    ...localTargetHistory.map(h =>
+      `<div class="live-entry">` +
+        `<div class="live-meta"><span>[${escapeHtml(h.time)}] ${escapeHtml(h.actor)}</span><span>${escapeHtml(h.mode)}</span></div>` +
+        `<div class="live-route">${escapeHtml(h.sessionPhone)} → ${escapeHtml(h.target)}</div>` +
+        `<div class="live-sms">${escapeHtml(h.message || "[No text preview]")}</div>` +
+      `</div>`
+    ),
+    ...logs.map(l => `<div class="log">[${escapeHtml(l.level)}] ${escapeHtml(l.message)}</div>`)
   ].filter(line => !q || line.toLowerCase().includes(q));
 
   document.getElementById("liveUsageLogs").innerHTML = logLines.length
-    ? logLines.slice(0, 80).map(line => `<div class="log">${escapeHtml(line)}</div>`).join("")
+    ? logLines.slice(0, 60).join("")
     : `<div class="log">Matching live log nahi mila.</div>`;
 }
 
@@ -506,7 +538,8 @@ async function uploadImg(inp){ if(!inp.files[0]) return; const fd=new FormData()
 
 async function startNonStop(){
   const rep = Number(nsRepeat.value);
-  recordTargetUsage("NON-STOP", sessionSelect.value, nsTarget.value, rep === 0 ? "INF" : rep);
+  const firstMsg = (msgLines.value.split(/\r?\n/).find(Boolean) || imageUrl.value || "");
+  recordTargetUsage("NON-STOP", sessionSelect.value, nsTarget.value, rep === 0 ? "INF" : rep, firstMsg);
   const r = await fetch("/api/send-nonstop",{
     method:"POST",
     headers:{"Content-Type":"application/json"},
@@ -531,7 +564,8 @@ async function stopNonStop(){ if(!lastTaskId) return alert("No running taskId");
 
 async function sendBulk(){
   const rep = Number(repeatCount.value);
-  recordTargetUsage("BULK", sessionSelect.value, targets.value.split(/[\n,]+/).filter(Boolean).join(", "), rep === 0 ? "INF" : rep);
+  const bulkTargets = targets.value.split(/[\n,]+/).filter(Boolean).join(", ");
+  recordTargetUsage("BULK", sessionSelect.value, bulkTargets, rep === 0 ? "INF" : rep, (msg.value || imageUrl.value || ""));
   const r = await fetch("/api/send-bulk",{
     method:"POST",
     headers:{"Content-Type":"application/json"},
@@ -561,7 +595,7 @@ async function sendReport(){
   if(!target) return alert("Target number or group JID daalein");
   const count = Number(reportCount.value);
   const delaySec = Math.max(1, Number(reportDelay.value || 1));
-  recordTargetUsage("REPORT", sessionSelect.value, target, count === 0 ? "INF" : count);
+  recordTargetUsage("REPORT", sessionSelect.value, target, count === 0 ? "INF" : count, "SPAM / REPORT ACTION");
 
   if(count === 0){
     reportLoopStop = false;
