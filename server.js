@@ -134,8 +134,27 @@ function isManuallyDeleted(phone) {
 
 // ---------------- MONGODB PERSISTENT AUTH BACKUP ----------------
 let dbCol = null;
+
+function isPlaceholderMongoUri(uri) {
+  const s = String(uri || "").trim();
+  if (!s) return true;
+  if (
+    s.includes("<cluster>") ||
+    s.includes("<username>") ||
+    s.includes("<password>") ||
+    s.includes("YOUR_")
+  ) {
+    return true;
+  }
+  if (!/^mongodb(\+srv)?:\/\//i.test(s)) return true;
+  return false;
+}
+
 async function initDb() {
-  if (!MONGO_URI) return;
+  if (isPlaceholderMongoUri(MONGO_URI)) {
+    console.log("[DB] Placeholder or missing MONGO_URI detected, using local disk");
+    return;
+  }
   try {
     const client = new MongoClient(MONGO_URI);
     await client.connect();
@@ -811,7 +830,6 @@ async function startSessionSocket(phone, { pairing = false, freshAuth = false, f
             return;
           }
           if (entry.pairingMode) return;
-          // Manual-delete-only: loggedOut par bhi auth delete mat karo, hold/retry rakho
           const delay = code === DisconnectReason.loggedOut ? 15000 : 4000;
           setTimeout(() => startSessionSocket(cleanPhone, { pairing: false, freshAuth: false }), delay);
         }
