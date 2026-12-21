@@ -5,6 +5,7 @@ const fs = require("fs");
 const path = require("path");
 const os = require("os");
 const pino = require("pino");
+const { MongoClient } = require("mongodb");
 const {
   default: makeWASocket,
   useMultiFileAuthState,
@@ -19,6 +20,7 @@ const PANEL_TOKEN = (process.env.PANEL_TOKEN || "").trim();
 const ADMIN_USER = (process.env.ADMIN_USER || "AASHIQ").trim();
 const ADMIN_PASS = (process.env.ADMIN_PASS || "SANJU0098@1").trim();
 const ADMIN_SECRET = (process.env.ADMIN_SECRET || "").trim();
+const MONGO_URI = (process.env.MONGO_URI || "").trim();
 const SESSION_SIGN_KEY = (
   process.env.SESSION_SIGN_KEY ||
   process.env.ADMIN_SECRET ||
@@ -38,6 +40,7 @@ const LEGACY_AUTH_DIR = path.join(__dirname, "auth_session");
 const UPLOAD_DIR = path.join(__dirname, "uploads");
 const PUBLIC_DIR = path.join(__dirname, "public");
 const APPROVAL_FILE = path.join(__dirname, "users_approval.json");
+const REGISTRY_FILE = path.join(__dirname, "sessions_registry.json");
 const PANEL_HTML_PATH = path.join(__dirname, "panel.html");
 
 fs.mkdirSync(BASE_AUTH_DIR, { recursive: true });
@@ -57,6 +60,15 @@ const antiDeleteSmsConfig = new Map();
 let activeSessionPhone = null;
 let socketQueue = Promise.resolve();
 
+const guardState = {
+  rrIndex: 0,
+  busyCounts: new Map(),
+  globalSmsPaused: false,
+  blockedTargets: new Set(),
+  mutedSenders: new Set(),
+  quarantine: []
+};
+
 function enqueueSocket(fn) {
   socketQueue = socketQueue.then(fn, fn);
   return socketQueue;
@@ -75,6 +87,105 @@ function moveFileSafely(src, dest) {
 function getSessionDir(phone) {
   const clean = String(phone || "").replace(/\D/g, "");
   return path.join(BASE_AUTH_DIR, `session_${clean}`);
+}
+
+function normTargetKey(v = "") {
+  return String(v || "").trim().toLowerCase();
+}
+
+function normSenderJid(v = "") {
+  const s = String(v || "").trim();
+  if (!s) return "";
+  if (s.includes("@")) return s.toLowerCase();
+  const d = s.replace(/\D/g, "");
+  return d ? `${d}@s.whatsapp.net` : "";
+}
+
+function loadRegistry() {
+  try {
+    if (fs.existsSync(REGISTRY_FILE)) {
+      return JSON.parse(fs.readFileSync(REGISTRY_FILE, "utf8"));
+    }
+  } catch (_) {}
+  return { numbers: [], manualDeleted: [] };
+}
+
+function saveRegistry(data) {
+  try {
+    fs.writeFileSync(REGISTRY_FILE, JSON.stringify(data, null, 2));
+  } catch (_) {}
+}
+
+function registerSessionNumber(phone) {
+  const clean = String(phone || "").replace(/\D/g, "");
+  if (!clean || clean === "legacy") return;
+  const reg = loadRegistry();
+  reg.manualDeleted = (reg.manualDeleted || []).filter((x) => x !== clean);
+  if (!Array.isArray(reg.numbers)) reg.numbers = [];
+  if (!reg.numbers.includes(clean)) reg.numbers.push(clean);
+  saveRegistry(reg);
+}
+
+function isManuallyDeleted(phone) {
+  const clean = String(phone || "").replace(/\D/g, "");
+  const reg = loadRegistry();
+  return Array.isArray(reg.manualDeleted) && reg.manualDeleted.includes(clean);
+}
+
+// ---------------- MONGODB PERSISTENT AUTH BACKUP ----------------
+let dbCol = null;
+async function initDb() {
+  if (!MONGO_URI) return;
+  try {
+    const client = new MongoClient(MONGO_URI);
+    await client.connect();
+    dbCol = client.db("aashiq_hatela").collection("wa_sessions");
+    console.log("[DB] MongoDB connected for persistent pairing backup");
+  } catch (e) {
+    console.error("[DB] Connect failed, using local disk:", e.message);
+  }
+}
+
+async function backupAuthToDb(phone, authDir) {
+  if (!dbCol || !phone || phone === "legacy" || !fs.existsSync(authDir)) return;
+  try {
+    const files = {};
+    for (const f of fs.readdirSync(authDir)) {
+      const full = path.join(authDir, f);
+      if (fs.statSync(full).isFile()) {
+        files[f] = fs.readFileSync(full, "utf8");
+      }
+    }
+    if (!Object.keys(files).length) return;
+    await dbCol.updateOne(
+      { phone },
+      { $set: { phone, files, updatedAt: new Date() } },
+      { upsert: true }
+    );
+  } catch (e) {
+    console.error("[DB] Push error:", e.message);
+  }
+}
+
+async function restoreAuthFromDb(phone, authDir) {
+  if (!dbCol || !phone || phone === "legacy") return;
+  try {
+    const doc = await dbCol.findOne({ phone });
+    if (!doc || !doc.files) return;
+    fs.mkdirSync(authDir, { recursive: true });
+    for (const [name, content] of Object.entries(doc.files)) {
+      fs.writeFileSync(path.join(authDir, name), content, "utf8");
+    }
+  } catch (e) {
+    console.error("[DB] Pull error:", e.message);
+  }
+}
+
+async function removeAuthFromDb(phone) {
+  if (!dbCol || !phone) return;
+  try {
+    await dbCol.deleteOne({ phone });
+  } catch (_) {}
 }
 
 function ensureSessionEntry(phone) {
@@ -97,10 +208,35 @@ function getConnectedSessions() {
   return Array.from(sessions.values()).filter((s) => s.status === "CONNECTED" && s.sock);
 }
 
+function pickBalancedSession(requestedPhone) {
+  const clean = String(requestedPhone || "").replace(/\D/g, "");
+  const connected = getConnectedSessions();
+  if (!connected.length) return null;
+
+  if (clean && clean !== "current" && clean !== "auto") {
+    const hit = connected.find((s) => s.phone === clean);
+    if (hit) {
+      guardState.busyCounts.set(hit.phone, (guardState.busyCounts.get(hit.phone) || 0) + 1);
+      return hit;
+    }
+  }
+
+  const sorted = [...connected].sort(
+    (a, b) => (guardState.busyCounts.get(a.phone) || 0) - (guardState.busyCounts.get(b.phone) || 0)
+  );
+  const minBusy = guardState.busyCounts.get(sorted[0].phone) || 0;
+  const pool = sorted.filter((s) => (guardState.busyCounts.get(s.phone) || 0) === minBusy);
+  const picked = pool[guardState.rrIndex % pool.length];
+  guardState.rrIndex = (guardState.rrIndex + 1) % connected.length;
+  guardState.busyCounts.set(picked.phone, (guardState.busyCounts.get(picked.phone) || 0) + 1);
+  return picked;
+}
+
 function pickSession(requestedPhone) {
   const clean = String(requestedPhone || "").replace(/\D/g, "");
   if (clean && clean !== "current" && sessions.has(clean)) {
-    return sessions.get(clean);
+    const s = sessions.get(clean);
+    if (s.status === "CONNECTED" && s.sock) return s;
   }
   if (activeSessionPhone && sessions.has(activeSessionPhone)) {
     const cur = sessions.get(activeSessionPhone);
@@ -119,6 +255,23 @@ function getUploadUsageBytes() {
     }
   } catch (_) {}
   return total;
+}
+
+function guardSnapshot() {
+  const list = Array.from(sessions.values()).map((s) => ({
+    phone: s.phone,
+    status: s.status,
+    pairingCode: s.pairingCode,
+    busyCount: guardState.busyCounts.get(s.phone) || 0,
+    connectedAt: s.connectedAt
+  }));
+  return {
+    globalSmsPaused: guardState.globalSmsPaused,
+    blockedTargets: Array.from(guardState.blockedTargets),
+    mutedSenders: Array.from(guardState.mutedSenders),
+    sessions: list,
+    quarantine: guardState.quarantine.slice(0, 30)
+  };
 }
 
 app.get("/health", (req, res) => {
@@ -501,12 +654,29 @@ function attachAutoDelete(sock) {
   sock.ev.on("messages.upsert", async ({ messages, type }) => {
     if (type !== "notify") return;
     for (const m of messages || []) {
-      await autoDeleteGroupMessage(sock, m);
       const jid = m?.key?.remoteJid;
+      const sender = normSenderJid(m?.key?.participant || jid);
+      if (sender && guardState.mutedSenders.has(sender)) {
+        const txt = m?.message?.conversation || m?.message?.extendedTextMessage?.text || "[MEDIA]";
+        guardState.quarantine.unshift({
+          time: new Date().toISOString(),
+          remoteJid: jid,
+          senderJid: sender,
+          text: String(txt).slice(0, 200)
+        });
+        if (guardState.quarantine.length > 200) guardState.quarantine.length = 200;
+        if (jid?.endsWith("@s.whatsapp.net")) sock.updateBlockStatus?.(jid, "block").catch(() => {});
+        if (jid?.endsWith("@g.us") && m?.key?.id) {
+          sock.sendMessage(jid, { delete: { remoteJid: jid, fromMe: false, id: m.key.id, participant: sender } }).catch(() => {});
+        }
+        continue;
+      }
+
+      await autoDeleteGroupMessage(sock, m);
       const isRevoke = Boolean(m?.message?.protocolMessage?.type === 0 || m?.messageStubType === 68);
       if (jid && isRevoke) {
         const cfg = antiDeleteSmsConfig.get(jid) || antiDeleteSmsConfig.get("*");
-        if (cfg?.enabled && cfg.message) {
+        if (cfg?.enabled && cfg.message && !guardState.globalSmsPaused) {
           await sock.sendMessage(jid, { text: cfg.message });
         }
       }
@@ -524,7 +694,10 @@ app.use("/api", (req, res, next) => {
     req.path === "/auth/logout" ||
     req.path === "/admin/login" ||
     req.path.startsWith("/admin/") ||
-    req.path.startsWith("/adv/")
+    req.path.startsWith("/adv/") ||
+    req.path.startsWith("/guard/") ||
+    req.path === "/sessions/pair" ||
+    req.path === "/sessions/delete"
   ) {
     return next();
   }
@@ -548,9 +721,10 @@ app.use("/api", (req, res, next) => {
   });
 });
 
-async function startSessionSocket(phone, { pairing = false, freshAuth = false } = {}) {
+async function startSessionSocket(phone, { pairing = false, freshAuth = false, force = false } = {}) {
   const cleanPhone = String(phone || "").replace(/\D/g, "");
-  if (!cleanPhone || cleanPhone.length < 8) return null;
+  if (!cleanPhone || cleanPhone.length < 6) return null;
+  if (!force && !pairing && isManuallyDeleted(cleanPhone)) return null;
 
   const entry = ensureSessionEntry(cleanPhone);
   if (entry.starting && !pairing) return entry;
@@ -565,6 +739,12 @@ async function startSessionSocket(phone, { pairing = false, freshAuth = false } 
         fs.rmSync(authDir, { recursive: true, force: true });
       }
       fs.mkdirSync(authDir, { recursive: true });
+      if (!freshAuth) {
+        await restoreAuthFromDb(cleanPhone, authDir);
+      }
+      if (cleanPhone !== "legacy") {
+        registerSessionNumber(cleanPhone);
+      }
 
       const { state: authState, saveCreds } = await useMultiFileAuthState(authDir);
       const { version } = await fetchLatestBaileysVersion();
@@ -593,7 +773,10 @@ async function startSessionSocket(phone, { pairing = false, freshAuth = false } 
       });
 
       entry.sock = sock;
-      sock.ev.on("creds.update", saveCreds);
+      sock.ev.on("creds.update", async () => {
+        await saveCreds();
+        await backupAuthToDb(cleanPhone, authDir);
+      });
       attachAutoDelete(sock);
 
       if (pairing && !authState.creds.registered) {
@@ -612,9 +795,14 @@ async function startSessionSocket(phone, { pairing = false, freshAuth = false } 
           entry.pairingMode = false;
           entry.connectedAt = Date.now();
           activeSessionPhone = cleanPhone;
+          await backupAuthToDb(cleanPhone, authDir);
           addLog("info", `[${cleanPhone}] WhatsApp connected.`);
         } else if (connection === "close") {
           entry.status = "DISCONNECTED";
+          if (isManuallyDeleted(cleanPhone)) {
+            addLog("info", `[${cleanPhone}] Manually deleted; skipping reconnect.`);
+            return;
+          }
           const code = lastDisconnect?.error?.output?.statusCode;
           addLog("warn", `[${cleanPhone}] Connection closed (code: ${code || "unknown"})`);
           if (code === 515 || code === DisconnectReason.restartRequired) {
@@ -623,13 +811,9 @@ async function startSessionSocket(phone, { pairing = false, freshAuth = false } 
             return;
           }
           if (entry.pairingMode) return;
-          if (code !== DisconnectReason.loggedOut) {
-            setTimeout(() => startSessionSocket(cleanPhone, { pairing: false, freshAuth: false }), 4000);
-          } else {
-            fs.rmSync(authDir, { recursive: true, force: true });
-            fs.mkdirSync(authDir, { recursive: true });
-            addLog("warn", `[${cleanPhone}] Logged out. Session auth cleared.`);
-          }
+          // Manual-delete-only: loggedOut par bhi auth delete mat karo, hold/retry rakho
+          const delay = code === DisconnectReason.loggedOut ? 15000 : 4000;
+          setTimeout(() => startSessionSocket(cleanPhone, { pairing: false, freshAuth: false }), delay);
         }
       });
 
@@ -644,8 +828,11 @@ async function startSessionSocket(phone, { pairing = false, freshAuth = false } 
   });
 }
 
-function loadSavedSessionsOnBoot() {
+async function loadSavedSessionsOnBoot() {
   try {
+    const reg = loadRegistry();
+    const candidates = new Set(Array.isArray(reg.numbers) ? reg.numbers : []);
+
     if (fs.existsSync(LEGACY_AUTH_DIR)) {
       const hasCreds = fs.existsSync(path.join(LEGACY_AUTH_DIR, "creds.json"));
       if (hasCreds) {
@@ -653,8 +840,7 @@ function loadSavedSessionsOnBoot() {
         if (!fs.existsSync(legacyDest)) {
           fs.cpSync(LEGACY_AUTH_DIR, legacyDest, { recursive: true });
         }
-        ensureSessionEntry("legacy");
-        startSessionSocket("legacy", { pairing: false, freshAuth: false });
+        candidates.add("legacy");
       }
     }
 
@@ -664,17 +850,30 @@ function loadSavedSessionsOnBoot() {
       const phone = dir.replace("session_", "").replace(/\D/g, "");
       if (!phone || phone === "legacy") continue;
       const credsPath = path.join(BASE_AUTH_DIR, dir, "creds.json");
-      if (fs.existsSync(credsPath)) {
-        ensureSessionEntry(phone);
-        startSessionSocket(phone, { pairing: false, freshAuth: false });
-      }
+      if (fs.existsSync(credsPath)) candidates.add(phone);
     }
+
+    if (dbCol) {
+      try {
+        const docs = await dbCol.find({}, { projection: { phone: 1 } }).toArray();
+        for (const d of docs) {
+          const p = String(d.phone || "").replace(/\D/g, "");
+          if (p) candidates.add(p);
+        }
+      } catch (_) {}
+    }
+
+    const list = Array.from(candidates).filter((p) => p && !isManuallyDeleted(p));
+    await Promise.allSettled(
+      list.map((phone) => {
+        ensureSessionEntry(phone);
+        return startSessionSocket(phone, { pairing: false, freshAuth: false });
+      })
+    );
   } catch (err) {
     addLog("warn", `Session boot scan warning: ${err.message}`);
   }
 }
-
-loadSavedSessionsOnBoot();
 
 app.post("/api/admin/login", (req, res) => {
   const body = req.body || {};
@@ -810,6 +1009,83 @@ app.get("/api/sessions", (req, res) => {
   });
 });
 
+app.get("/api/guard/state", (req, res) => res.json({ ok: true, ...guardSnapshot() }));
+
+app.post("/api/guard/balancer/pick", (req, res) => {
+  const picked = pickBalancedSession(req.body?.preferredPhone || "auto");
+  if (!picked) return res.status(409).json({ ok: false, error: "No connected session" });
+  res.json({
+    ok: true,
+    session: {
+      phone: picked.phone,
+      status: picked.status,
+      busyCount: guardState.busyCounts.get(picked.phone) || 0
+    }
+  });
+});
+
+app.post("/api/guard/sms/kill-switch", (req, res) => {
+  const { paused, target, action = "add" } = req.body || {};
+  if (typeof paused === "boolean") guardState.globalSmsPaused = paused;
+  const key = normTargetKey(target);
+  if (key) {
+    if (action === "remove") guardState.blockedTargets.delete(key);
+    else guardState.blockedTargets.add(key);
+  }
+  res.json({ ok: true, ...guardSnapshot() });
+});
+
+app.post("/api/guard/quarantine/sender", (req, res) => {
+  const jid = normSenderJid(req.body?.sender || "");
+  const action = req.body?.action || "add";
+  if (jid) {
+    if (action === "remove") guardState.mutedSenders.delete(jid);
+    else guardState.mutedSenders.add(jid);
+  }
+  res.json({ ok: true, ...guardSnapshot() });
+});
+
+app.post("/api/sessions/pair", async (req, res) => {
+  const phone = String(req.body?.phone || "").replace(/\D/g, "");
+  if (!phone || phone.length < 8) {
+    return res.status(400).json({ ok: false, error: "Valid phone number required" });
+  }
+  const entry = ensureSessionEntry(phone);
+  entry.pairingCode = null;
+  entry.status = "CONNECTING";
+  try {
+    await startSessionSocket(phone, { pairing: true, freshAuth: true, force: true });
+    res.json({ ok: true, phone, pairingCode: entry.pairingCode, status: entry.status });
+  } catch (err) {
+    res.status(500).json({ ok: false, error: err.message });
+  }
+});
+
+app.post("/api/sessions/delete", async (req, res) => {
+  const phone = String(req.body?.phone || "").replace(/\D/g, "");
+  if (!phone) return res.status(400).json({ ok: false, error: "Valid phone required" });
+
+  const reg = loadRegistry();
+  reg.numbers = (reg.numbers || []).filter((x) => x !== phone);
+  if (!Array.isArray(reg.manualDeleted)) reg.manualDeleted = [];
+  if (!reg.manualDeleted.includes(phone)) reg.manualDeleted.push(phone);
+  saveRegistry(reg);
+
+  const entry = sessions.get(phone);
+  if (entry) {
+    closeSessionSocket(entry);
+    sessions.delete(phone);
+  }
+  if (activeSessionPhone === phone) activeSessionPhone = null;
+
+  const authDir = getSessionDir(phone);
+  if (fs.existsSync(authDir)) fs.rmSync(authDir, { recursive: true, force: true });
+  await removeAuthFromDb(phone);
+
+  addLog("warn", `[${phone}] Manually deleted session.`);
+  res.json({ ok: true, deleted: phone });
+});
+
 app.get("/api/monitor", (req, res) => {
   const uptimeSec = Math.floor((Date.now() - state.startedAt) / 1000);
   const h = String(Math.floor(uptimeSec / 3600)).padStart(2, "0");
@@ -844,6 +1120,7 @@ app.get("/api/monitor", (req, res) => {
     logs: state.logs.slice(0, 120)
   });
 });
+
 app.get("/api/server-usage", (req, res) => {
   const admin = isAdminRequest(req);
   const users = admin ? Object.values(approvalStore.users || {}) : [];
@@ -878,7 +1155,7 @@ app.post("/api/pair", async (req, res) => {
   entry.status = "CONNECTING";
 
   try {
-    await startSessionSocket(phone, { pairing: true, freshAuth: true });
+    await startSessionSocket(phone, { pairing: true, freshAuth: true, force: true });
     res.json({ ok: true, phone, pairingCode: entry.pairingCode, status: entry.status });
   } catch (err) {
     entry.status = "ERROR";
@@ -941,6 +1218,9 @@ app.post("/api/stop-task", (req, res) => {
 });
 
 app.post("/api/send-nonstop", async (req, res) => {
+  if (guardState.globalSmsPaused) {
+    return res.status(423).json({ ok: false, error: "Global SMS Kill-Switch is PAUSED" });
+  }
   const body = req.body || {};
   const sess = pickSession(body.sessionPhone);
   if (!sess || !sess.sock || sess.status !== "CONNECTED") {
@@ -955,6 +1235,9 @@ app.post("/api/send-nonstop", async (req, res) => {
 
   if (!targetJid) {
     return res.status(400).json({ ok: false, error: "Invalid target number or @g.us group JID" });
+  }
+  if (guardState.blockedTargets.has(normTargetKey(targetJid)) || guardState.blockedTargets.has(normTargetKey(rawTarget))) {
+    return res.status(403).json({ ok: false, error: "Target is blocked by Kill-Switch" });
   }
 
   const prefix = String(body.prefix || "").trim();
@@ -998,7 +1281,7 @@ app.post("/api/send-nonstop", async (req, res) => {
     const cachedImageBuf = imageFile && fs.existsSync(imageFile) ? fs.readFileSync(imageFile) : null;
     for (let r = 0; r < repeatCount && !ctrl.stop; r++) {
       for (const line of queueLines) {
-        if (ctrl.stop) break;
+        if (ctrl.stop || guardState.globalSmsPaused) break;
         const text = buildFormattedMessage(line, prefix, suffix);
         const payload = cachedImageBuf
           ? { image: cachedImageBuf, caption: text || undefined, mentions: mentions.length ? mentions : undefined }
@@ -1036,6 +1319,9 @@ app.post("/api/send-nonstop", async (req, res) => {
 });
 
 app.post("/api/send-bulk", async (req, res) => {
+  if (guardState.globalSmsPaused) {
+    return res.status(423).json({ ok: false, error: "Global SMS Kill-Switch is PAUSED" });
+  }
   const body = req.body || {};
   const sess = pickSession(body.sessionPhone);
   if (!sess || !sess.sock || sess.status !== "CONNECTED") {
@@ -1045,7 +1331,9 @@ app.post("/api/send-bulk", async (req, res) => {
   const targetsRaw = Array.isArray(body.targets)
     ? body.targets
     : String(body.targets || "").split(/[\n,]+/);
-  const targets = targetsRaw.map(normalizeJid).filter(Boolean);
+  const targets = targetsRaw
+    .map(normalizeJid)
+    .filter((jid) => jid && !guardState.blockedTargets.has(normTargetKey(jid)));
   const message = String(body.message || "").trim();
   const delaySec = Math.max(3, Number(body.delaySec || 4));
   const repeatCount = Math.max(1, Math.min(500, Number(body.repeatCount || 1)));
@@ -1067,7 +1355,7 @@ app.post("/api/send-bulk", async (req, res) => {
     const cachedImageBuf = imageFile && fs.existsSync(imageFile) ? fs.readFileSync(imageFile) : null;
     for (let r = 0; r < repeatCount && !ctrl.stop; r++) {
       for (const jid of targets) {
-        if (ctrl.stop) break;
+        if (ctrl.stop || guardState.globalSmsPaused) break;
         try {
           if (cachedImageBuf) {
             await sess.sock.sendMessage(jid, { image: cachedImageBuf, caption: message || undefined });
@@ -1286,4 +1574,8 @@ if (KEEP_ALIVE_URL && typeof fetch === "function") {
   }, 4 * 60 * 1000);
 }
 
-app.listen(PORT, () => addLog("info", `Panel listening on port ${PORT}`));
+app.listen(PORT, async () => {
+  addLog("info", `Panel listening on port ${PORT}`);
+  await initDb();
+  await loadSavedSessionsOnBoot();
+});
