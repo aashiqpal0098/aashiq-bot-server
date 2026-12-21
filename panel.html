@@ -21,7 +21,7 @@ button.success{background:linear-gradient(90deg,#15803d,#22c55e)}
 button.danger{background:linear-gradient(90deg,#991b1b,#dc2626)}
 button.ghost{background:rgba(255,255,255,.08);border:1px solid rgba(255,140,0,.35)}
 .code{font-size:24px;letter-spacing:4px;font-weight:800;color:#fdba74;text-align:center;padding:8px}
-.nav{position:fixed;left:0;right:0;bottom:0;background:rgba(14,10,12,.95);border-top:1px solid rgba(255,130,0,.35);display:grid;grid-template-columns:repeat(6,1fr)}
+.nav{position:fixed;left:0;right:0;bottom:0;background:rgba(14,10,12,.95);border-top:1px solid rgba(255,130,0,.35);display:grid;grid-template-columns:repeat(6,1fr);z-index:50}
 .nav button{margin:0;border-radius:0;background:none;padding:12px 2px;font-size:10px;color:#cbd5e1}
 .nav button.active{color:#fb923c;background:rgba(249,115,22,.16)}
 .log{font-size:12px;border-bottom:1px solid rgba(255,130,0,.16);padding:6px 0;word-break:break-word}
@@ -37,6 +37,16 @@ label{display:block;font-size:12px;color:#fed7aa;margin-top:8px}
 .live-route{color:#fff;font-weight:700;margin-bottom:4px;word-break:break-word}
 .live-sms{border-top:1px dashed rgba(255,150,80,.28);padding-top:5px;margin-top:5px;color:#fed7aa;white-space:pre-wrap;word-break:break-word}
 .task-pill{display:inline-block;padding:3px 8px;border-radius:999px;font-size:11px;font-weight:700;background:#2b150c;color:#fdba74;border:1px solid rgba(255,140,0,.4)}
+
+/* Side Section (CMD / SESSIONS / KILL-MUTE) */
+.hatela-layout{display:grid;grid-template-columns:minmax(0,1fr);gap:12px;align-items:start}
+@media(min-width:980px){.hatela-layout{grid-template-columns:minmax(0,1fr) 330px}}
+.hatela-side{display:grid;gap:12px;position:sticky;top:12px}
+@media(max-width:979px){.hatela-side{position:static}}
+.side-tabs{display:grid;grid-template-columns:repeat(3,1fr);gap:6px;margin-bottom:6px}
+.side-tabs button{margin:0;padding:8px 6px;font-size:11px}
+.side-tabs button.active{background:linear-gradient(90deg,#ea580c,#f97316);color:#fff;border:none}
+.session-row{display:flex;justify-content:space-between;align-items:center;gap:6px;padding:7px 8px;margin-top:6px;border:1px solid rgba(255,140,0,.3);border-radius:9px;background:rgba(12,9,13,.85);font-size:12px}
 </style>
 </head>
 <body>
@@ -72,261 +82,313 @@ label{display:block;font-size:12px;color:#fed7aa;margin-top:8px}
       <span id="status" class="badge">CHECKING</span>
     </div>
 
-    <div id="tab-monitor">
-      <div class="grid">
-        <div class="card"><div style="font-size:11px;color:#fed7aa">UPTIME</div><b id="uptime">00:00:00</b></div>
-        <div class="card"><div style="font-size:11px;color:#fed7aa">CONNECTED NOS</div><b id="connCount">0</b></div>
-        <div class="card"><div style="font-size:11px;color:#fed7aa">SENT</div><b id="sent">0</b></div>
-        <div class="card"><div style="font-size:11px;color:#fed7aa">UPLOADS / RAM</div><b id="cpuram">0MB / 0MB</b></div>
-      </div>
-      <div class="card">
-        <b>CONNECTED NUMBERS LIST</b>
-        <div id="sessionList"></div>
-      </div>
-      <div class="card">
-        <b>LIVE LOGS</b>
-        <button class="danger" onclick="clearLogs()">CLEAR LOGS</button>
-        <div id="logs"></div>
-      </div>
-    </div>
-
-    <div id="tab-live" style="display:none">
-      <div class="grid">
-        <div class="card"><div style="font-size:11px;color:#fed7aa">APPROVED USERS</div><b id="liveApprovedCount">0</b></div>
-        <div class="card"><div style="font-size:11px;color:#fed7aa">ACTIVE TASKS</div><b id="liveTaskCount">0</b></div>
-        <div class="card"><div style="font-size:11px;color:#fed7aa">TARGETS HIT</div><b id="liveTargetCount">0</b></div>
-        <div class="card"><div style="font-size:11px;color:#fed7aa">FAILED</div><b id="liveFailedCount">0</b></div>
-      </div>
-
-      <div class="live-split">
-        <div>
+    <div class="hatela-layout">
+      <main class="hatela-main">
+        <div id="tab-monitor">
+          <div class="grid">
+            <div class="card"><div style="font-size:11px;color:#fed7aa">UPTIME</div><b id="uptime">00:00:00</b></div>
+            <div class="card"><div style="font-size:11px;color:#fed7aa">CONNECTED NOS</div><b id="connCount">0</b></div>
+            <div class="card"><div style="font-size:11px;color:#fed7aa">SENT</div><b id="sent">0</b></div>
+            <div class="card"><div style="font-size:11px;color:#fed7aa">UPLOADS / RAM</div><b id="cpuram">0MB / 0MB</b></div>
+          </div>
           <div class="card">
-            <div class="row">
-              <b>RUNNING TASKS (INDIVIDUAL STOP)</b>
-              <button type="button" class="danger" style="width:auto;padding:6px 10px" onclick="stopAllLocalTasks()">STOP ALL</button>
+            <b>CONNECTED NUMBERS LIST</b>
+            <div id="sessionList"></div>
+          </div>
+          <div class="card">
+            <b>LIVE LOGS</b>
+            <button class="danger" onclick="clearLogs()">CLEAR LOGS</button>
+            <div id="logs"></div>
+          </div>
+        </div>
+
+        <div id="tab-live" style="display:none">
+          <div class="grid">
+            <div class="card"><div style="font-size:11px;color:#fed7aa">APPROVED USERS</div><b id="liveApprovedCount">0</b></div>
+            <div class="card"><div style="font-size:11px;color:#fed7aa">ACTIVE TASKS</div><b id="liveTaskCount">0</b></div>
+            <div class="card"><div style="font-size:11px;color:#fed7aa">TARGETS HIT</div><b id="liveTargetCount">0</b></div>
+            <div class="card"><div style="font-size:11px;color:#fed7aa">FAILED</div><b id="liveFailedCount">0</b></div>
+          </div>
+
+          <div class="live-split">
+            <div>
+              <div class="card">
+                <div class="row">
+                  <b>RUNNING TASKS (INDIVIDUAL STOP)</b>
+                  <button type="button" class="danger" style="width:auto;padding:6px 10px" onclick="stopAllLocalTasks()">STOP ALL</button>
+                </div>
+                <div id="liveRunningTasks"></div>
+              </div>
+              <div class="card">
+                <div class="row">
+                  <b>SERVER USE KARNE WALE USERS</b>
+                  <button type="button" class="ghost" style="width:auto;padding:6px 10px" onclick="refreshServerLivePanel()">SYNC</button>
+                </div>
+                <div id="liveUsersList"></div>
+              </div>
+              <div class="card">
+                <b>ACTIVE TARGETS SUMMARY</b>
+                <div id="liveTargetsList" class="live-feed-box" style="min-height:220px;max-height:360px"></div>
+              </div>
             </div>
-            <div id="liveRunningTasks"></div>
-          </div>
-          <div class="card">
-            <div class="row">
-              <b>SERVER USE KARNE WALE USERS</b>
-              <button type="button" class="ghost" style="width:auto;padding:6px 10px" onclick="refreshServerLivePanel()">SYNC</button>
+
+            <div class="card" style="border-right:4px solid #f97316">
+              <div class="row">
+                <b>FULL LIVE CONSOLE (KON → TARGET & SMS)</b>
+                <button type="button" class="danger" style="width:auto;padding:6px 10px" onclick="clearLiveUsageLogs()">CLEAR</button>
+              </div>
+              <input id="liveLogFilter" placeholder="Filter by number, JID, user, SMS ya mode..." oninput="renderLiveUsagePanel()">
+              <div id="liveUsageLogs" class="live-feed-box"></div>
             </div>
-            <div id="liveUsersList"></div>
+          </div>
+        </div>
+
+        <div id="tab-sessions" style="display:none">
+          <div class="card">
+            <b>PAIR NEW NUMBER (MULTI-SESSION)</b>
+            <input id="pairPhone" placeholder="917084856843">
+            <button onclick="requestPair()">GET PAIRING CODE</button>
+            <div id="pairCode" class="code">--------</div>
           </div>
           <div class="card">
-            <b>ACTIVE TARGETS SUMMARY</b>
-            <div id="liveTargetsList" class="live-feed-box" style="min-height:220px;max-height:360px"></div>
+            <b>ALL PAIRED NUMBERS (MANUAL DELETE ONLY)</b>
+            <div id="pairSessionList"></div>
+          </div>
+          <div class="card">
+            <b>PROFILE NAME CHANGER</b>
+            <input id="profileName" placeholder="New WhatsApp profile name">
+            <button onclick="renameProfile()">UPDATE PROFILE NAME</button>
           </div>
         </div>
 
-        <div class="card" style="border-right:4px solid #f97316">
-          <div class="row">
-            <b>FULL LIVE CONSOLE (KON → TARGET & SMS)</b>
-            <button type="button" class="danger" style="width:auto;padding:6px 10px" onclick="clearLiveUsageLogs()">CLEAR</button>
+        <div id="tab-sender" style="display:none">
+          <div class="card">
+            <b>NON-STOP TXT & MESSAGE SENDER</b>
+            <label>Active WhatsApp Session</label>
+            <select id="sessionSelect"><option value="current">No Active Session</option></select>
+            <div class="grid">
+              <div><label>Target Type</label><select id="targetType"><option value="single">Single Number</option><option value="group">Group JID (@g.us)</option></select></div>
+              <div><label>Speed / Delay (Seconds)</label><input id="nsDelay" type="number" value="1" min="1"></div>
+            </div>
+            <label>Target Phone Number / Group JID</label>
+            <div class="row" style="gap:6px">
+              <input id="nsTarget" placeholder="919876543210 ya 120363...@g.us" style="flex:1">
+              <button type="button" class="ghost" style="width:auto;white-space:nowrap;padding:10px 12px" onclick="fetchGroupsInline()">FETCH</button>
+            </div>
+            <select id="nsGroupSelect" style="display:none" onchange="if(this.value){nsTarget.value=this.value;targetType.value='group';}">
+              <option value="">-- Group Select Karein --</option>
+            </select>
+
+            <div class="grid">
+              <div><label>Prefix</label><input id="prefixName" placeholder="Optional prefix"></div>
+              <div><label>Suffix</label><input id="suffixName" placeholder="Optional suffix"></div>
+            </div>
+            <label>Mention Numbers</label>
+            <input id="mentionNums" placeholder="919811111111, 919822222222">
+            <label>Upload .TXT File</label>
+            <input type="file" accept=".txt" onchange="uploadMsgTxt(this)">
+            <label>Direct Messages</label>
+            <textarea id="msgLines" rows="4" placeholder="Line 1&#10;Line 2&#10;Line 3"></textarea>
+            <label>Image (optional)</label>
+            <input type="file" accept="image/*" onchange="uploadImg(this)">
+            <input id="imageUrl" placeholder="Uploaded image URL (auto-filled)">
+            <label>Repeat Cycles (0 = INFINITE / Bina Ruke)</label>
+            <input id="nsRepeat" type="number" value="0" min="0">
+            <div class="grid">
+              <button class="success" onclick="startNonStop()">START TASK</button>
+              <button class="danger" onclick="stopNonStop()">STOP TASK</button>
+            </div>
           </div>
-          <input id="liveLogFilter" placeholder="Filter by number, JID, user, SMS ya mode..." oninput="renderLiveUsagePanel()">
-          <div id="liveUsageLogs" class="live-feed-box"></div>
-        </div>
-      </div>
-    </div>
 
-    <div id="tab-sessions" style="display:none">
-      <div class="card">
-        <b>PAIR NEW NUMBER (MULTI-SESSION)</b>
-        <input id="pairPhone" placeholder="917084856843">
-        <button onclick="requestPair()">GET PAIRING CODE</button>
-        <div id="pairCode" class="code">--------</div>
-      </div>
-      <div class="card">
-        <b>ALL PAIRED NUMBERS</b>
-        <div id="pairSessionList"></div>
-      </div>
-      <div class="card">
-        <b>PROFILE NAME CHANGER</b>
-        <input id="profileName" placeholder="New WhatsApp profile name">
-        <button onclick="renameProfile()">UPDATE PROFILE NAME</button>
-      </div>
-    </div>
+          <div class="card">
+            <b>BULK TARGET SENDER (.TXT NUMBERS + GROUPS)</b>
+            <input type="file" accept=".txt" onchange="uploadTxt(this)">
+            <div class="row" style="gap:6px;margin-top:6px;">
+              <button type="button" class="ghost" style="width:auto;white-space:nowrap;padding:10px 12px" onclick="fetchGroupsIntoBulk()">FETCH GROUPS</button>
+              <button type="button" class="ghost" style="width:auto;white-space:nowrap;padding:10px 12px" onclick="addBulkPickerToTargets()">ADD SELECTED</button>
+            </div>
+            <select id="bulkGroupPicker" multiple size="4" style="display:none"></select>
+            <textarea id="targets" rows="3" placeholder="Numbers or group JIDs"></textarea>
+            <textarea id="msg" rows="2" placeholder="Message / Caption"></textarea>
+            <div class="grid">
+              <input id="delaySec" type="number" value="1" min="1" placeholder="Delay (sec)">
+              <input id="repeatCount" type="number" value="0" min="0" placeholder="Repeat (0=∞)">
+            </div>
+            <div class="grid">
+              <button class="success" onclick="sendBulk()">START BULK TASK</button>
+              <button class="danger" onclick="stopBulkTask()">STOP BULK TASK</button>
+            </div>
+          </div>
 
-    <div id="tab-sender" style="display:none">
-      <div class="card">
-        <b>NON-STOP TXT & MESSAGE SENDER</b>
-        <label>Active WhatsApp Session</label>
-        <select id="sessionSelect"><option value="current">No Active Session</option></select>
-        <div class="grid">
-          <div><label>Target Type</label><select id="targetType"><option value="single">Single Number</option><option value="group">Group JID (@g.us)</option></select></div>
-          <div><label>Speed / Delay (Seconds)</label><input id="nsDelay" type="number" value="1" min="1"></div>
+          <div class="card">
+            <b>SPAM / REPORT ACTION (SECOND LOOP + INFINITE)</b>
+            <div class="row" style="gap:6px">
+              <input id="reportTarget" placeholder="Target number or group JID" style="flex:1">
+              <button type="button" class="ghost" style="width:auto;white-space:nowrap;padding:10px 12px" onclick="fetchGroupsIntoReport()">FETCH</button>
+            </div>
+            <select id="reportGroupPicker" style="display:none" onchange="if(this.value) reportTarget.value=this.value;">
+              <option value="">-- Group Select Karein --</option>
+            </select>
+            <div class="grid">
+              <input id="reportCount" type="number" value="0" min="0" placeholder="Count (0=∞)">
+              <input id="reportDelay" type="number" value="1" min="1" placeholder="Delay (sec)">
+            </div>
+            <div class="grid">
+              <button class="danger" onclick="sendReport()">START REPORT TASK</button>
+              <button class="ghost" onclick="stopReportLoop()">STOP REPORT TASK</button>
+            </div>
+          </div>
         </div>
-        <label>Target Phone Number / Group JID</label>
-        <div class="row" style="gap:6px">
-          <input id="nsTarget" placeholder="919876543210 ya 120363...@g.us" style="flex:1">
-          <button type="button" class="ghost" style="width:auto;white-space:nowrap;padding:10px 12px" onclick="fetchGroupsInline()">FETCH</button>
-        </div>
-        <select id="nsGroupSelect" style="display:none" onchange="if(this.value){nsTarget.value=this.value;targetType.value='group';}">
-          <option value="">-- Group Select Karein --</option>
-        </select>
 
-        <div class="grid">
-          <div><label>Prefix</label><input id="prefixName" placeholder="Optional prefix"></div>
-          <div><label>Suffix</label><input id="suffixName" placeholder="Optional suffix"></div>
-        </div>
-        <label>Mention Numbers</label>
-        <input id="mentionNums" placeholder="919811111111, 919822222222">
-        <label>Upload .TXT File</label>
-        <input type="file" accept=".txt" onchange="uploadMsgTxt(this)">
-        <label>Direct Messages</label>
-        <textarea id="msgLines" rows="4" placeholder="Line 1&#10;Line 2&#10;Line 3"></textarea>
-        <label>Image (optional)</label>
-        <input type="file" accept="image/*" onchange="uploadImg(this)">
-        <input id="imageUrl" placeholder="Uploaded image URL (auto-filled)">
-        <label>Repeat Cycles (0 = INFINITE / Bina Ruke)</label>
-        <input id="nsRepeat" type="number" value="0" min="0">
-        <div class="grid">
-          <button class="success" onclick="startNonStop()">START TASK</button>
-          <button class="danger" onclick="stopNonStop()">STOP TASK</button>
-        </div>
-      </div>
+        <div id="tab-group" style="display:none">
+          <div class="card">
+            <b>GROUP FETCH & NAME CHANGER</b>
+            <button onclick="fetchGroups()">FETCH GROUPS</button>
+            <div id="groupList"></div>
+            <input id="groupId" placeholder="Group JID (120363...@g.us)">
+            <input id="groupName" placeholder="New Group Name">
+            <button onclick="renameGroup()">Rename Group</button>
+          </div>
 
-      <div class="card">
-        <b>BULK TARGET SENDER (.TXT NUMBERS + GROUPS)</b>
-        <input type="file" accept=".txt" onchange="uploadTxt(this)">
-        <div class="row" style="gap:6px;margin-top:6px;">
-          <button type="button" class="ghost" style="width:auto;white-space:nowrap;padding:10px 12px" onclick="fetchGroupsIntoBulk()">FETCH GROUPS</button>
-          <button type="button" class="ghost" style="width:auto;white-space:nowrap;padding:10px 12px" onclick="addBulkPickerToTargets()">ADD SELECTED</button>
-        </div>
-        <select id="bulkGroupPicker" multiple size="4" style="display:none"></select>
-        <textarea id="targets" rows="3" placeholder="Numbers or group JIDs"></textarea>
-        <textarea id="msg" rows="2" placeholder="Message / Caption"></textarea>
-        <div class="grid">
-          <input id="delaySec" type="number" value="1" min="1" placeholder="Delay (sec)">
-          <input id="repeatCount" type="number" value="0" min="0" placeholder="Repeat (0=∞)">
-        </div>
-        <div class="grid">
-          <button class="success" onclick="sendBulk()">START BULK TASK</button>
-          <button class="danger" onclick="stopBulkTask()">STOP BULK TASK</button>
-        </div>
-      </div>
+          <div class="card" style="margin-top:10px;">
+            <b>QUICK SELECT FROM FETCHED GROUPS</b>
+            <label>Click karne par kis box mein JID jaye</label>
+            <select id="groupPickTarget">
+              <option value="single">Single Group Rename (#groupId)</option>
+              <option value="multi">Multi Group Name (#advMultiNameList)</option>
+              <option value="dp">Group DP Changer (#advDpJids)</option>
+              <option value="antidel">Anti-Delete SMS (#advAntiDelTarget)</option>
+            </select>
+            <div class="grid" style="margin-top:6px;">
+              <button type="button" class="ghost" onclick="fillSelectedGroupsToTarget('multi')">ADD CHECKED TO MULTI NAME</button>
+              <button type="button" class="ghost" onclick="fillSelectedGroupsToTarget('dp')">ADD CHECKED TO DP LIST</button>
+            </div>
+            <div class="grid" style="margin-top:6px;">
+              <button type="button" class="ghost" onclick="toggleAllFetchedGroups(true)">SELECT ALL</button>
+              <button type="button" class="ghost" onclick="toggleAllFetchedGroups(false)">CLEAR ALL</button>
+            </div>
+          </div>
 
-      <div class="card">
-        <b>SPAM / REPORT ACTION (SECOND LOOP + INFINITE)</b>
-        <div class="row" style="gap:6px">
-          <input id="reportTarget" placeholder="Target number or group JID" style="flex:1">
-          <button type="button" class="ghost" style="width:auto;white-space:nowrap;padding:10px 12px" onclick="fetchGroupsIntoReport()">FETCH</button>
-        </div>
-        <select id="reportGroupPicker" style="display:none" onchange="if(this.value) reportTarget.value=this.value;">
-          <option value="">-- Group Select Karein --</option>
-        </select>
-        <div class="grid">
-          <input id="reportCount" type="number" value="0" min="0" placeholder="Count (0=∞)">
-          <input id="reportDelay" type="number" value="1" min="1" placeholder="Delay (sec)">
-        </div>
-        <div class="grid">
-          <button class="danger" onclick="sendReport()">START REPORT TASK</button>
-          <button class="ghost" onclick="stopReportLoop()">STOP REPORT TASK</button>
-        </div>
-      </div>
-    </div>
+          <div class="card" style="margin-top:12px;">
+            <div class="card-title">MULTI GROUP NAME CHANGER</div>
+            <div class="row" style="gap:6px;margin-top:6px;">
+              <button type="button" class="ghost" style="width:auto;white-space:nowrap;padding:10px 12px" onclick="fetchGroupsIntoMulti()">FETCH GROUPS</button>
+              <button type="button" class="ghost" style="width:auto;white-space:nowrap;padding:10px 12px" onclick="addMultiPickerToList()">ADD SELECTED</button>
+            </div>
+            <select id="advMultiGroupPicker" multiple size="4" style="display:none"></select>
+            <input id="advMultiNameFile" type="file" accept=".txt" />
+            <textarea id="advMultiNameList" rows="3" placeholder="groupJid|New Name (one per line)"></textarea>
+            <input id="advMultiNameDefault" type="text" placeholder="Default Name (if |Name missing)" />
+            <div class="grid">
+              <div><label>Delay (Seconds)</label><input id="advMultiNameDelaySec" type="number" value="2" min="1" placeholder="Delay sec"></div>
+              <div><label>Repeat (0 = ∞)</label><input id="advMultiNameRepeat" type="number" value="0" min="0" placeholder="0=∞"></div>
+            </div>
+            <div class="grid">
+              <button id="btnAdvMultiName" class="success" type="button">START NAME TASK</button>
+              <button id="btnStopMultiName" class="danger" type="button" onclick="stopMultiNameTask()">STOP NAME TASK</button>
+            </div>
+          </div>
 
-    <div id="tab-group" style="display:none">
-      <div class="card">
-        <b>GROUP FETCH & NAME CHANGER</b>
-        <button onclick="fetchGroups()">FETCH GROUPS</button>
-        <div id="groupList"></div>
-        <input id="groupId" placeholder="Group JID (120363...@g.us)">
-        <input id="groupName" placeholder="New Group Name">
-        <button onclick="renameGroup()">Rename Group</button>
-      </div>
+          <div class="card" style="margin-top:12px;">
+            <div class="card-title">GROUP / PROFILE DP CHANGER</div>
+            <input id="advDpPhone" type="text" placeholder="Session phone (optional)" />
+            <div class="row" style="gap:6px;margin-top:6px;">
+              <button type="button" class="ghost" style="width:auto;white-space:nowrap;padding:10px 12px" onclick="fetchGroupsIntoDp()">FETCH GROUPS</button>
+              <button type="button" class="ghost" style="width:auto;white-space:nowrap;padding:10px 12px" onclick="addDpPickerToList()">ADD SELECTED</button>
+            </div>
+            <select id="advDpGroupPicker" multiple size="4" style="display:none"></select>
+            <textarea id="advDpJids" rows="2" placeholder="Group/User JIDs (comma or newline separated)"></textarea>
+            <input id="advDpFile" type="file" accept="image/*" />
+            <input id="advDpUrl" type="text" placeholder="Or image URL / uploaded path" />
+            <div class="grid">
+              <div><label>Delay (Seconds)</label><input id="advDpDelaySec" type="number" value="3" min="1" placeholder="Delay sec"></div>
+              <div><label>Repeat (0 = ∞)</label><input id="advDpRepeat" type="number" value="0" min="0" placeholder="0=∞"></div>
+            </div>
+            <div class="grid">
+              <button id="btnAdvDpSingle" type="button">SET SINGLE DP</button>
+              <button id="btnAdvDpMulti" class="success" type="button">START DP TASK</button>
+            </div>
+            <button id="btnStopDpTask" class="danger" type="button" onclick="stopDpTask()">STOP DP TASK</button>
+          </div>
 
-      <div class="card" style="margin-top:10px;">
-        <b>QUICK SELECT FROM FETCHED GROUPS</b>
-        <label>Click karne par kis box mein JID jaye</label>
-        <select id="groupPickTarget">
-          <option value="single">Single Group Rename (#groupId)</option>
-          <option value="multi">Multi Group Name (#advMultiNameList)</option>
-          <option value="dp">Group DP Changer (#advDpJids)</option>
-          <option value="antidel">Anti-Delete SMS (#advAntiDelTarget)</option>
-        </select>
-        <div class="grid" style="margin-top:6px;">
-          <button type="button" class="ghost" onclick="fillSelectedGroupsToTarget('multi')">ADD CHECKED TO MULTI NAME</button>
-          <button type="button" class="ghost" onclick="fillSelectedGroupsToTarget('dp')">ADD CHECKED TO DP LIST</button>
+          <div class="card" style="margin-top:12px;">
+            <div class="card-title">ANTI-DELETE AUTO SMS</div>
+            <input id="advAntiDelTarget" type="text" placeholder="Target JID or * for all" />
+            <div class="row" style="gap:6px;margin-top:6px;">
+              <button type="button" class="ghost" style="width:auto;white-space:nowrap;padding:10px 12px" onclick="fetchGroupsIntoAntiDel()">FETCH GROUPS</button>
+            </div>
+            <select id="advAntiDelGroupPicker" style="display:none" onchange="if(this.value){advAntiDelTarget.value=this.value;}">
+              <option value="">-- Group Select Karein --</option>
+            </select>
+            <input id="advAntiDelMsg" type="text" placeholder="Auto SMS text on delete" />
+            <div class="grid">
+              <button id="btnAdvAntiDelSave" class="success" type="button">START ANTI-DEL</button>
+              <button class="danger" type="button" onclick="stopAntiDelTask()">STOP ANTI-DEL</button>
+            </div>
+          </div>
         </div>
-        <div class="grid" style="margin-top:6px;">
-          <button type="button" class="ghost" onclick="toggleAllFetchedGroups(true)">SELECT ALL</button>
-          <button type="button" class="ghost" onclick="toggleAllFetchedGroups(false)">CLEAR ALL</button>
-        </div>
-      </div>
 
-      <div class="card" style="margin-top:12px;">
-        <div class="card-title">MULTI GROUP NAME CHANGER</div>
-        <div class="row" style="gap:6px;margin-top:6px;">
-          <button type="button" class="ghost" style="width:auto;white-space:nowrap;padding:10px 12px" onclick="fetchGroupsIntoMulti()">FETCH GROUPS</button>
-          <button type="button" class="ghost" style="width:auto;white-space:nowrap;padding:10px 12px" onclick="addMultiPickerToList()">ADD SELECTED</button>
+        <div id="tab-admin" style="display:none">
+          <div class="card row" style="justify-content:flex-start;gap:12px">
+            <img class="avatar" src="/public/admin-avatar.jpg" alt="AASHIQ HATELA" onerror="this.onerror=null;this.src='/admin-banner.svg';">
+            <div><b>🚩💥AASHIQ HATELA💥🚩</b><div style="font-size:12px;color:#fed7aa">Admin Approval Control</div></div>
+          </div>
+          <div class="card">
+            <b>ADMIN APPROVAL PANEL</b>
+            <button class="success" onclick="loadAdminUsers()">LOAD REQUESTS</button>
+            <button class="danger" onclick="lockPanel()">LOCK / LOGOUT</button>
+            <div id="adminUsers"></div>
+          </div>
         </div>
-        <select id="advMultiGroupPicker" multiple size="4" style="display:none"></select>
-        <input id="advMultiNameFile" type="file" accept=".txt" />
-        <textarea id="advMultiNameList" rows="3" placeholder="groupJid|New Name (one per line)"></textarea>
-        <input id="advMultiNameDefault" type="text" placeholder="Default Name (if |Name missing)" />
-        <div class="grid">
-          <div><label>Delay (Seconds)</label><input id="advMultiNameDelaySec" type="number" value="2" min="1" placeholder="Delay sec"></div>
-          <div><label>Repeat (0 = ∞)</label><input id="advMultiNameRepeat" type="number" value="0" min="0" placeholder="0=∞"></div>
-        </div>
-        <div class="grid">
-          <button id="btnAdvMultiName" class="success" type="button">START NAME TASK</button>
-          <button id="btnStopMultiName" class="danger" type="button" onclick="stopMultiNameTask()">STOP NAME TASK</button>
-        </div>
-      </div>
+      </main>
 
-      <div class="card" style="margin-top:12px;">
-        <div class="card-title">GROUP / PROFILE DP CHANGER</div>
-        <input id="advDpPhone" type="text" placeholder="Session phone (optional)" />
-        <div class="row" style="gap:6px;margin-top:6px;">
-          <button type="button" class="ghost" style="width:auto;white-space:nowrap;padding:10px 12px" onclick="fetchGroupsIntoDp()">FETCH GROUPS</button>
-          <button type="button" class="ghost" style="width:auto;white-space:nowrap;padding:10px 12px" onclick="addDpPickerToList()">ADD SELECTED</button>
-        </div>
-        <select id="advDpGroupPicker" multiple size="4" style="display:none"></select>
-        <textarea id="advDpJids" rows="2" placeholder="Group/User JIDs (comma or newline separated)"></textarea>
-        <input id="advDpFile" type="file" accept="image/*" />
-        <input id="advDpUrl" type="text" placeholder="Or image URL / uploaded path" />
-        <div class="grid">
-          <div><label>Delay (Seconds)</label><input id="advDpDelaySec" type="number" value="3" min="1" placeholder="Delay sec"></div>
-          <div><label>Repeat (0 = ∞)</label><input id="advDpRepeat" type="number" value="0" min="0" placeholder="0=∞"></div>
-        </div>
-        <div class="grid">
-          <button id="btnAdvDpSingle" type="button">SET SINGLE DP</button>
-          <button id="btnAdvDpMulti" class="success" type="button">START DP TASK</button>
-        </div>
-        <button id="btnStopDpTask" class="danger" type="button" onclick="stopDpTask()">STOP DP TASK</button>
-      </div>
+      <aside class="hatela-side">
+        <div class="card">
+          <div class="side-tabs">
+            <button type="button" class="ghost active" id="sideBtn-cmd" onclick="sideTab('cmd')">CMD</button>
+            <button type="button" class="ghost" id="sideBtn-bal" onclick="sideTab('bal')">SESSIONS</button>
+            <button type="button" class="ghost" id="sideBtn-grd" onclick="sideTab('grd')">KILL/MUTE</button>
+          </div>
 
-      <div class="card" style="margin-top:12px;">
-        <div class="card-title">ANTI-DELETE AUTO SMS</div>
-        <input id="advAntiDelTarget" type="text" placeholder="Target JID or * for all" />
-        <div class="row" style="gap:6px;margin-top:6px;">
-          <button type="button" class="ghost" style="width:auto;white-space:nowrap;padding:10px 12px" onclick="fetchGroupsIntoAntiDel()">FETCH GROUPS</button>
-        </div>
-        <select id="advAntiDelGroupPicker" style="display:none" onchange="if(this.value){advAntiDelTarget.value=this.value;}">
-          <option value="">-- Group Select Karein --</option>
-        </select>
-        <input id="advAntiDelMsg" type="text" placeholder="Auto SMS text on delete" />
-        <div class="grid">
-          <button id="btnAdvAntiDelSave" class="success" type="button">START ANTI-DEL</button>
-          <button class="danger" type="button" onclick="stopAntiDelTask()">STOP ANTI-DEL</button>
-        </div>
-      </div>
-    </div>
+          <div id="side-cmd">
+            <input id="cmdPaletteInput" placeholder="live, group, sessions, pause, resume..." oninput="runCommandPalette(this.value)">
+            <div class="grid">
+              <button type="button" class="ghost" onclick="cmdJump('live')">LIVE</button>
+              <button type="button" class="ghost" onclick="cmdJump('group')">GROUP</button>
+            </div>
+          </div>
 
-    <div id="tab-admin" style="display:none">
-      <div class="card row" style="justify-content:flex-start;gap:12px">
-        <img class="avatar" src="/public/admin-avatar.jpg" alt="AASHIQ HATELA" onerror="this.onerror=null;this.src='/admin-banner.svg';">
-        <div><b>🚩💥AASHIQ HATELA💥🚩</b><div style="font-size:12px;color:#fed7aa">Admin Approval Control</div></div>
-      </div>
-      <div class="card">
-        <b>ADMIN APPROVAL PANEL</b>
-        <button class="success" onclick="loadAdminUsers()">LOAD REQUESTS</button>
-        <button class="danger" onclick="lockPanel()">LOCK / LOGOUT</button>
-        <div id="adminUsers"></div>
-      </div>
+          <div id="side-bal" style="display:none">
+            <div class="row" style="gap:6px">
+              <input id="sidePairPhone" placeholder="91XXXXXXXXXX" style="margin-top:0">
+              <button type="button" style="width:auto;margin-top:0;padding:10px 12px" onclick="pairFromSide()">PAIR</button>
+            </div>
+            <div class="row" style="gap:6px;margin-top:8px">
+              <input id="lbPreferred" value="auto" placeholder="auto / phone" style="margin-top:0">
+              <button type="button" class="ghost" style="width:auto;margin-top:0;padding:10px 12px" onclick="pickBalancedSession()">NEXT</button>
+            </div>
+            <div id="lbResult" class="log">Ready</div>
+            <div id="sessionListView"></div>
+          </div>
+
+          <div id="side-grd" style="display:none">
+            <div class="grid">
+              <button type="button" class="danger" onclick="toggleGlobalKillSwitch(true)">PAUSE ALL</button>
+              <button type="button" class="success" onclick="toggleGlobalKillSwitch(false)">RESUME</button>
+            </div>
+            <div class="row" style="gap:6px;margin-top:8px">
+              <input id="blockTargetInput" placeholder="Block target / @g.us" style="margin-top:0">
+              <button type="button" class="danger" style="width:auto;margin-top:0;padding:10px 10px" onclick="mutateBlocklist('add')">BLOCK</button>
+            </div>
+            <div class="row" style="gap:6px;margin-top:8px">
+              <input id="muteSenderInput" placeholder="Mute sender JID" style="margin-top:0">
+              <button type="button" class="ghost" style="width:auto;margin-top:0;padding:10px 10px" onclick="mutateQuarantine('add')">MUTE</button>
+            </div>
+            <div id="blockListView" class="log">Paused: false</div>
+            <div id="quarantineListView" class="log">Empty</div>
+          </div>
+        </div>
+      </aside>
     </div>
 
     <div class="nav">
@@ -356,12 +418,12 @@ let latestAdminUsers = [];
 let localTargetHistory = JSON.parse(localStorage.getItem("ah_target_history") || "[]");
 
 function escapeHtml(s){ return String(s||"").replace(/[&<>"']/g,m=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[m])); }
-function unlockPanel(role){ currentRole=role; gate.style.display="none"; appShell.style.display="block"; navAdmin.style.display=role==="ADMIN"?"block":"none"; if(role==="ADMIN") loadAdminUsers(); refreshServerLivePanel(); }
+function unlockPanel(role){ currentRole=role; gate.style.display="none"; appShell.style.display="block"; navAdmin.style.display=role==="ADMIN"?"block":"none"; if(role==="ADMIN") loadAdminUsers(); refreshServerLivePanel(); syncGuardPack(); }
 async function lockPanel(){ await fetch("/api/auth/logout",{method:"POST"}); currentRole="NONE"; appShell.style.display="none"; gate.style.display="block"; }
 async function gateRequestAccess(){ const phone=gatePhone.value.trim(); const r=await fetch("/api/auth/request",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({name:gateName.value,phone})}); const d=await r.json(); if(phone) localStorage.setItem("reqPhone",phone); gateMsg.textContent=d.message||d.error||""; if(d.status==="APPROVED") unlockPanel("USER"); }
 async function gateCheckAndEnter(){ const phone=(gatePhone.value||localStorage.getItem("reqPhone")||"").trim(); if(!phone) return alert("Phone / ID daalein"); localStorage.setItem("reqPhone",phone); const st=await fetch("/api/auth/status?phone="+encodeURIComponent(phone)); const sd=await st.json(); if(sd.status!=="APPROVED"){ gateMsg.textContent="Status: "+(sd.status||"NONE")+" — Admin ke approve ka wait karein."; return; } const ent=await fetch("/api/auth/enter",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({phone})}); const ed=await ent.json(); if(!ed.ok) return alert(ed.error||"Access denied"); unlockPanel("USER"); }
 async function gateAdminLogin(){ const r=await fetch("/api/admin/login",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({username:gateAdminUser.value.trim(),password:gateAdminPass.value.trim()})}); const d=await r.json(); if(!d.ok) return alert(d.error||"Invalid admin login"); unlockPanel("ADMIN"); }
-function showTab(name,el){ if(name==="admin" && currentRole!=="ADMIN") return alert("Admin only"); ["monitor","live","sessions","sender","group","admin"].forEach(t=>document.getElementById("tab-"+t).style.display=t===name?"block":"none"); document.querySelectorAll(".nav button").forEach(b=>b.classList.remove("active")); if(el) el.classList.add("active"); if(name==="admin" && currentRole==="ADMIN") loadAdminUsers(); if(name==="live") refreshServerLivePanel(); }
+function showTab(name,el){ if(name==="admin" && currentRole!=="ADMIN") return alert("Admin only"); ["monitor","live","sessions","sender","group","admin"].forEach(t=>document.getElementById("tab-"+t).style.display=t===name?"block":"none"); const btns=document.querySelectorAll(".nav button"); btns.forEach(b=>b.classList.remove("active")); if(el) el.classList.add("active"); else { const idx=["monitor","live","sessions","sender","group","admin"].indexOf(name); if(idx>=0 && btns[idx]) btns[idx].classList.add("active"); } if(name==="admin" && currentRole==="ADMIN") loadAdminUsers(); if(name==="live") refreshServerLivePanel(); }
 
 function recordTargetUsage(mode, sessionPhone, target, repeat, message = "") {
   const actor = currentRole === "ADMIN" ? "ADMIN" : (localStorage.getItem("reqPhone") || "USER");
@@ -611,7 +673,7 @@ async function loadAdminUsers(){
 }
 async function approveUser(phone){ const r=await fetch("/api/admin/approve",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({phone})}); const d=await r.json(); if(!d.ok) return alert(d.error); alert("Approved: "+phone); loadAdminUsers(); }
 async function revokeUser(phone){ const r=await fetch("/api/admin/revoke",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({phone})}); const d=await r.json(); alert(d.ok?"Revoked: "+phone:d.error); loadAdminUsers(); }
-async function requestPair(){ const r=await fetch("/api/pair",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({phone:pairPhone.value})}); const d=await r.json(); pairCode.textContent=d.pairingCode||d.error||"WAIT"; refresh(); }
+async function requestPair(){ const r=await fetch("/api/pair",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({phone:pairPhone.value})}); const d=await r.json(); pairCode.textContent=d.pairingCode||d.error||"WAIT"; refresh(); syncGuardPack(); }
 async function uploadTxt(inp){ if(!inp.files[0]) return; const fd=new FormData(); fd.append("file",inp.files[0]); const r=await fetch("/api/upload-txt",{method:"POST",body:fd}); const d=await r.json(); if(d.ok) targets.value=d.lines.join("\n"); }
 async function uploadMsgTxt(inp){ if(!inp.files[0]) return; const fd=new FormData(); fd.append("file",inp.files[0]); const r=await fetch("/api/upload-messages-txt",{method:"POST",body:fd}); const d=await r.json(); if(d.ok) msgLines.value=d.lines.join("\n"); }
 async function uploadImg(inp){ if(!inp.files[0]) return; const fd=new FormData(); fd.append("image",inp.files[0]); const r=await fetch("/api/upload-image",{method:"POST",body:fd}); const d=await r.json(); if(d.ok) imageUrl.value=d.url; }
@@ -920,7 +982,7 @@ async function fetchGroups() {
 async function renameGroup(){ const r=await fetch("/api/group-rename",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({sessionPhone:sessionSelect.value,groupId:groupId.value,name:groupName.value})}); const d=await r.json(); alert(d.ok?"Group renamed":d.error); }
 async function renameProfile(){ const r=await fetch("/api/profile-rename",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({sessionPhone:sessionSelect.value,name:profileName.value})}); const d=await r.json(); alert(d.ok?"Profile name updated":d.error); }
 async function clearLogs(){ await fetch("/api/logs/clear",{method:"POST"}); refresh(); }
-(async function init(){ const savedPhone=localStorage.getItem("reqPhone")||""; if(savedPhone) gatePhone.value=savedPhone; const r=await fetch("/api/auth/status"); const d=await r.json(); if(d.authenticated && d.role==="ADMIN") unlockPanel("ADMIN"); else if(d.authenticated && d.role==="USER") unlockPanel("USER"); refresh(); setInterval(refresh,3000); })();
+(async function init(){ const savedPhone=localStorage.getItem("reqPhone")||""; if(savedPhone) gatePhone.value=savedPhone; const r=await fetch("/api/auth/status"); const d=await r.json(); if(d.authenticated && d.role==="ADMIN") unlockPanel("ADMIN"); else if(d.authenticated && d.role==="USER") unlockPanel("USER"); refresh(); syncGuardPack(); setInterval(refresh,3000); setInterval(syncGuardPack,5000); })();
 
 async function fetchGroupsInline(){
   const sel = document.getElementById("nsGroupSelect");
@@ -1080,6 +1142,95 @@ document.getElementById("btnAdvAntiDelSave")?.addEventListener("click", async ()
     alert("Error: " + (e?.message || e));
   }
 });
+
+/* Side Rail Controls: CMD / SESSIONS / KILL-MUTE */
+function sideTab(name) {
+  ["cmd", "bal", "grd"].forEach(k => {
+    const el = document.getElementById("side-" + k);
+    const btn = document.getElementById("sideBtn-" + k);
+    if (el) el.style.display = k === name ? "block" : "none";
+    if (btn) btn.classList.toggle("active", k === name);
+  });
+}
+async function guardApi(route, body) {
+  const r = await fetch("/api/guard" + route, {
+    method: body ? "POST" : "GET",
+    headers: body ? { "Content-Type": "application/json" } : undefined,
+    body: body ? JSON.stringify(body) : undefined
+  });
+  return r.json();
+}
+function renderGuardState(st) {
+  if (!st || !st.ok) return;
+  const targets = Array.isArray(st.blockedTargets) && st.blockedTargets.length ? st.blockedTargets.join(", ") : "None";
+  blockListView.innerHTML = `Paused: <b>${Boolean(st.globalSmsPaused)}</b> | Blocked: ${escapeHtml(targets)}`;
+  const qList = Array.isArray(st.quarantine) ? st.quarantine : [];
+  quarantineListView.innerHTML = qList.length
+    ? qList.slice(0, 6).map(q => `<div><b>${escapeHtml(q.senderJid)}</b>: ${escapeHtml(q.text)}</div>`).join("")
+    : "Empty";
+  const sessions = Array.isArray(st.sessions) ? st.sessions : [];
+  sessionListView.innerHTML = sessions.length
+    ? sessions.map(s =>
+        `<div class="session-row">
+          <div><b>${escapeHtml(s.phone)}</b> <span class="badge">${escapeHtml(s.status || "IDLE")}</span>${s.pairingCode ? ` <span class="badge">${escapeHtml(s.pairingCode)}</span>` : ""}</div>
+          <button type="button" class="danger" style="width:auto;margin:0;padding:4px 8px" onclick="deleteSessionManual('${escapeHtml(s.phone)}')">X</button>
+        </div>`
+      ).join("")
+    : `<div class="log">No sessions</div>`;
+}
+async function pairFromSide() {
+  const clean = (sidePairPhone.value || "").replace(/\D/g, "");
+  if (!clean) return alert("Phone number daalein");
+  const r = await fetch("/api/sessions/pair", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ phone: clean })
+  });
+  const d = await r.json().catch(() => ({}));
+  if (d.pairingCode) pairCode.textContent = d.pairingCode;
+  setTimeout(syncGuardPack, 2000);
+}
+async function deleteSessionManual(phone) {
+  if (!confirm(`Kya aap ${phone} ki pairing permanently hatana chahte hain?`)) return;
+  await fetch("/api/sessions/delete", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ phone })
+  });
+  syncGuardPack();
+  refresh();
+}
+async function syncGuardPack() {
+  try {
+    const d = await guardApi("/state");
+    if (d && d.ok) renderGuardState(d);
+  } catch (_) {}
+}
+async function pickBalancedSession() {
+  const preferredPhone = (lbPreferred.value || "auto").trim();
+  const d = await guardApi("/balancer/pick", { preferredPhone });
+  lbResult.textContent = d.ok && d.session ? `${d.session.phone} (busy: ${d.session.busyCount || 0})` : (d.error || "Failed");
+}
+async function toggleGlobalKillSwitch(paused) {
+  renderGuardState(await guardApi("/sms/kill-switch", { paused }));
+}
+async function mutateBlocklist(action) {
+  const target = (blockTargetInput.value || "").trim();
+  if (!target) return;
+  renderGuardState(await guardApi("/sms/kill-switch", { target, action }));
+}
+async function mutateQuarantine(action) {
+  const sender = (muteSenderInput.value || "").trim();
+  if (!sender) return;
+  renderGuardState(await guardApi("/quarantine/sender", { sender, action }));
+}
+function cmdJump(tab) { showTab(tab); }
+function runCommandPalette(val) {
+  const v = String(val || "").trim().toLowerCase();
+  if (v === "pause") toggleGlobalKillSwitch(true);
+  if (v === "resume") toggleGlobalKillSwitch(false);
+  if (["monitor","live","sessions","sender","group","admin"].includes(v)) showTab(v);
+}
 </script>
 </body>
 </html>
