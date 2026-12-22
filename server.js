@@ -616,8 +616,28 @@ async function resolveRecipientJid(sock, rawInput) {
   }
 }
 
+function getLiveTimestampTag() {
+  const now = new Date();
+  const day = now.toLocaleDateString("en-IN", { weekday: "long", timeZone: "Asia/Kolkata" });
+  const date = now.toLocaleDateString("en-IN", {
+    day: "2-digit",
+    month: "2-digit",
+    year: "numeric",
+    timeZone: "Asia/Kolkata"
+  });
+  const time = now.toLocaleTimeString("en-IN", {
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    hour12: true,
+    timeZone: "Asia/Kolkata"
+  });
+  return `[${day}, ${date} | ${time}]`;
+}
+
 function buildFormattedMessage(line, prefix, suffix) {
-  return [prefix, line, suffix].filter(Boolean).join(" ");
+  const stamp = getLiveTimestampTag();
+  return [prefix, line, suffix, stamp].filter(Boolean).join(" ");
 }
 
 function parseMentions(input) {
@@ -1114,11 +1134,12 @@ async function runBulkWorker(spec, ctrl) {
       if (!jid || guardState.blockedTargets.has(normTargetKey(jid))) continue;
 
       try {
+        const stampedMsg = [spec.message, getLiveTimestampTag()].filter(Boolean).join(" ");
         if (cachedImageBuf) {
-          await sess.sock.sendMessage(jid, { image: cachedImageBuf, caption: spec.message || undefined });
+          await sess.sock.sendMessage(jid, { image: cachedImageBuf, caption: stampedMsg || undefined });
           state.stats.images += 1;
         } else {
-          await sess.sock.sendMessage(jid, { text: spec.message });
+          await sess.sock.sendMessage(jid, { text: stampedMsg });
         }
         state.stats.sent += 1;
         taskView.sent += 1;
