@@ -34,9 +34,9 @@ const KEEP_ALIVE_URL = (
 
 const MAX_UPLOAD_BYTES = Math.max(20, Number(process.env.MAX_UPLOAD_MB || 80)) * 1024 * 1024;
 const MAX_FILE_AGE_MS = Math.max(1, Number(process.env.UPLOAD_MAX_AGE_HOURS || 6)) * 60 * 60 * 1000;
-const WATCHDOG_REBOOT_MS = Math.max(30000, Math.min(58000, Number(process.env.WATCHDOG_REBOOT_MS || 55000)));
 const WATCHDOG_ENABLED = String(process.env.WATCHDOG_ENABLED || "false").toLowerCase() === "true";
-const MAX_RAM_MB = Math.max(256, Number(process.env.MAX_RAM_MB || 460));
+const MAX_RAM_MB = Math.max(256, Number(process.env.MAX_RAM_MB || 1000));
+const WATCHDOG_HANG_MS = Math.max(60000, Number(process.env.WATCHDOG_HANG_MS || 120000));
 
 const BASE_AUTH_DIR = path.join(__dirname, "auth_sessions");
 const LEGACY_AUTH_DIR = path.join(__dirname, "auth_session");
@@ -64,7 +64,6 @@ const antiDeleteSmsConfig = new Map();
 let activeSessionPhone = null;
 let socketQueue = Promise.resolve();
 let lastHeartbeat = Date.now();
-const bootTime = Date.now();
 
 const guardState = {
   rrIndex: 0,
@@ -295,7 +294,8 @@ function ensureSessionEntry(phone) {
       pairingCode: null,
       starting: false,
       pairingMode: false,
-      connectedAt: null
+      connectedAt: null,
+      reconnectTimer: null
     });
   }
   return sessions.get(clean);
@@ -638,6 +638,10 @@ function formatSendError(err) {
 function closeSessionSocket(entry) {
   const oldSock = entry?.sock;
   if (!entry) return;
+  if (entry.reconnectTimer) {
+    clearTimeout(entry.reconnectTimer);
+    entry.reconnectTimer = null;
+  }
   entry.sock = null;
   if (!oldSock) return;
   try {
@@ -665,9 +669,10 @@ function getAdvSock(phone) {
   return null;
 }
 
-async function waitForConnectedSession(preferredPhone, timeoutMs = 45000) {
+async function waitForConnectedSession(preferredPhone, timeoutMs = 60000) {
   const start = Date.now();
   while (Date.now() - start < timeoutMs) {
+    touchHeartbeat();
     const s = pickSession(preferredPhone) || getConnectedSessions()[0];
     if (s?.sock && s.status === "CONNECTED") return s;
     await sleep(1500);
@@ -855,6 +860,7 @@ async function startSessionSocket(phone, { pairing = false, freshAuth = false, f
 
       entry.status = "CONNECTING";
       entry.pairingMode = Boolean(pairing);
+      entry.pairingCode = null;
       addLog("info", `[${cleanPhone}] Starting Baileys v${version.join(".")}...`);
 
       const sock = makeWASocket({
@@ -865,7 +871,10 @@ async function startSessionSocket(phone, { pairing = false, freshAuth = false, f
         },
         logger,
         printQRInTerminal: false,
-        browser: ["Mac OS", "Chrome", "124.0.0"],
+        browser: ["Ubuntu", "Chrome", "20.0.04"],
+        connectTimeoutMs: 60000,
+        defaultQueryTimeoutMs: 60000,
+        keepAliveIntervalMs: 25000,
         retryRequestDelayMs: 500,
         msgRetryCounterCache: {
           get: (k) => msgRetryCache.get(k),
@@ -877,17 +886,14 @@ async function startSessionSocket(phone, { pairing = false, freshAuth = false, f
 
       entry.sock = sock;
       sock.ev.on("creds.update", async () => {
-        await saveCreds();
-        await backupAuthToDb(cleanPhone, authDir);
+        try {
+          await saveCreds();
+          if (!entry.pairingMode && entry.status === "CONNECTED") {
+            await backupAuthToDb(cleanPhone, authDir);
+          }
+        } catch (_) {}
       });
       attachAutoDelete(sock);
-
-      if (pairing && !authState.creds.registered) {
-        await sleep(2500);
-        const code = await sock.requestPairingCode(cleanPhone);
-        entry.pairingCode = String(code || "").trim();
-        addLog("info", `[${cleanPhone}] Pairing code: ${entry.pairingCode}`);
-      }
 
       sock.ev.on("connection.update", async (update) => {
         if (entry.sock !== sock) return;
@@ -905,15 +911,47 @@ async function startSessionSocket(phone, { pairing = false, freshAuth = false, f
           if (isManuallyDeleted(cleanPhone)) return;
           const code = lastDisconnect?.error?.output?.statusCode;
           addLog("warn", `[${cleanPhone}] Closed (code: ${code || "unknown"})`);
-          if (entry.pairingMode) return;
-          const delay = code === DisconnectReason.loggedOut ? 15000 : 3000;
-          setTimeout(() => startSessionSocket(cleanPhone, { pairing: false, freshAuth: false }), delay);
+
+          if (code === DisconnectReason.loggedOut || code === 401) {
+            entry.pairingCode = null;
+            entry.pairingMode = false;
+            try {
+              fs.rmSync(authDir, { recursive: true, force: true });
+            } catch (_) {}
+            await removeAuthFromDb(cleanPhone);
+            addLog("error", `[${cleanPhone}] Logged out (401). Auth cleared — Pair again manually.`);
+            return;
+          }
+
+          if (entry.pairingMode && code !== 515) {
+            entry.pairingMode = false;
+            return;
+          }
+
+          entry.pairingMode = false;
+          if (entry.reconnectTimer) clearTimeout(entry.reconnectTimer);
+          entry.reconnectTimer = setTimeout(() => {
+            entry.reconnectTimer = null;
+            if (!entry.starting && entry.status !== "CONNECTED") {
+              startSessionSocket(cleanPhone, { pairing: false, freshAuth: false });
+            }
+          }, 4000);
         }
       });
+
+      if (pairing && !authState.creds.registered) {
+        await sleep(3500);
+        if (entry.sock === sock) {
+          const code = await sock.requestPairingCode(cleanPhone);
+          entry.pairingCode = String(code || "").replace(/[^A-Z0-9]/gi, "").trim() || null;
+          addLog("info", `[${cleanPhone}] Pairing code: ${entry.pairingCode}`);
+        }
+      }
 
       return entry;
     } catch (err) {
       entry.status = "ERROR";
+      entry.pairingMode = false;
       addLog("error", `[${cleanPhone}] Socket error: ${err.message}`);
       return entry;
     } finally {
@@ -964,13 +1002,17 @@ async function loadSavedSessionsOnBoot() {
 }
 
 async function runNonstopWorker(spec, ctrl) {
+  const isInfinite = Boolean(spec.infinite) || Number(spec.repeatCount) <= 0;
+  const maxRepeats = isInfinite ? Infinity : Math.max(1, Number(spec.repeatCount || 1));
+
   const taskView = {
     id: spec.id,
     type: "nonstop",
     sessionPhone: spec.sessionPhone,
     target: spec.targetJid,
+    imageUrl: spec.imageUrl || "",
     lines: spec.queueLines.length,
-    repeatCount: spec.repeatCount,
+    repeatCount: isInfinite ? "INF" : maxRepeats,
     delaySec: spec.delaySec,
     sent: 0,
     failed: 0,
@@ -978,12 +1020,12 @@ async function runNonstopWorker(spec, ctrl) {
   };
   state.tasks.unshift(taskView);
   activeTasks.set(spec.id, ctrl);
-  await persistTaskSpec({ ...spec, running: true });
+  await persistTaskSpec({ ...spec, infinite: isInfinite, running: true });
 
   const imageFile = spec.imageUrl ? path.join(UPLOAD_DIR, path.basename(spec.imageUrl)) : "";
   const cachedImageBuf = imageFile && fs.existsSync(imageFile) ? fs.readFileSync(imageFile) : null;
 
-  for (let r = 0; r < spec.repeatCount && !ctrl.stop; r++) {
+  for (let r = 0; r < maxRepeats && !ctrl.stop; r++) {
     for (const line of spec.queueLines) {
       if (ctrl.stop) break;
       if (guardState.globalSmsPaused) {
@@ -991,9 +1033,10 @@ async function runNonstopWorker(spec, ctrl) {
         continue;
       }
 
-      const sess = await waitForConnectedSession(spec.sessionPhone, 45000);
+      const sess = await waitForConnectedSession(spec.sessionPhone, 60000);
       if (!sess?.sock) {
         addLog("warn", `[${spec.id}] Waiting for WhatsApp session...`);
+        await sleep(3000);
         continue;
       }
 
@@ -1007,7 +1050,7 @@ async function runNonstopWorker(spec, ctrl) {
         if (payload.image) state.stats.images += 1;
         state.stats.sent += 1;
         taskView.sent += 1;
-        addLog("info", `[${sess.phone}] Sent to ${spec.targetJid} (${r + 1}/${spec.repeatCount})`);
+        addLog("info", `[${sess.phone}] Sent to ${spec.targetJid} (${isInfinite ? "INF" : `${r + 1}/${maxRepeats}`})`);
       } catch (err) {
         const detail = formatSendError(err);
         state.stats.failed += 1;
@@ -1026,16 +1069,20 @@ async function runNonstopWorker(spec, ctrl) {
   taskView.running = false;
   activeTasks.delete(spec.id);
   await persistTaskSpec({ ...spec, running: false });
-  addLog("info", `Task ${spec.id} finished`);
+  addLog("info", `Task ${spec.id} stopped`);
 }
 
 async function runBulkWorker(spec, ctrl) {
+  const isInfinite = Boolean(spec.infinite) || Number(spec.repeatCount) <= 0;
+  const maxRepeats = isInfinite ? Infinity : Math.max(1, Number(spec.repeatCount || 1));
+
   const taskView = {
     id: spec.id,
     type: "bulk",
     sessionPhone: spec.sessionPhone,
     targets: spec.targets.length,
-    repeatCount: spec.repeatCount,
+    imageUrl: spec.imageUrl || "",
+    repeatCount: isInfinite ? "INF" : maxRepeats,
     delaySec: spec.delaySec,
     sent: 0,
     failed: 0,
@@ -1043,12 +1090,12 @@ async function runBulkWorker(spec, ctrl) {
   };
   state.tasks.unshift(taskView);
   activeTasks.set(spec.id, ctrl);
-  await persistTaskSpec({ ...spec, running: true });
+  await persistTaskSpec({ ...spec, infinite: isInfinite, running: true });
 
   const imageFile = spec.imageUrl ? path.join(UPLOAD_DIR, path.basename(spec.imageUrl)) : "";
   const cachedImageBuf = imageFile && fs.existsSync(imageFile) ? fs.readFileSync(imageFile) : null;
 
-  for (let r = 0; r < spec.repeatCount && !ctrl.stop; r++) {
+  for (let r = 0; r < maxRepeats && !ctrl.stop; r++) {
     for (const rawJid of spec.targets) {
       if (ctrl.stop) break;
       if (guardState.globalSmsPaused) {
@@ -1056,8 +1103,12 @@ async function runBulkWorker(spec, ctrl) {
         continue;
       }
 
-      const sess = await waitForConnectedSession(spec.sessionPhone, 45000);
-      if (!sess?.sock) continue;
+      const sess = await waitForConnectedSession(spec.sessionPhone, 60000);
+      if (!sess?.sock) {
+        addLog("warn", `[${spec.id}] Waiting for WhatsApp session...`);
+        await sleep(3000);
+        continue;
+      }
 
       const jid = rawJid.includes("@") ? rawJid : await resolveRecipientJid(sess.sock, rawJid);
       if (!jid || guardState.blockedTargets.has(normTargetKey(jid))) continue;
@@ -1071,7 +1122,7 @@ async function runBulkWorker(spec, ctrl) {
         }
         state.stats.sent += 1;
         taskView.sent += 1;
-        addLog("info", `[${sess.phone}] Sent to ${jid} (${r + 1}/${spec.repeatCount})`);
+        addLog("info", `[${sess.phone}] Sent to ${jid} (${isInfinite ? "INF" : `${r + 1}/${maxRepeats}`})`);
       } catch (err) {
         const detail = formatSendError(err);
         state.stats.failed += 1;
@@ -1090,7 +1141,7 @@ async function runBulkWorker(spec, ctrl) {
   taskView.running = false;
   activeTasks.delete(spec.id);
   await persistTaskSpec({ ...spec, running: false });
-  addLog("info", `Task ${spec.id} finished`);
+  addLog("info", `Task ${spec.id} stopped`);
 }
 
 // ---------------- AUTH & ADMIN ROUTES ----------------
@@ -1196,19 +1247,33 @@ app.post("/api/guard/quarantine/sender", (req, res) => {
   res.json({ ok: true, ...guardSnapshot() });
 });
 
-app.post("/api/sessions/pair", async (req, res) => {
+async function handlePairRequest(req, res) {
   const phone = String(req.body?.phone || "").replace(/\D/g, "");
-  if (!phone || phone.length < 8) return res.status(400).json({ ok: false, error: "Valid phone number required" });
+  if (!phone || phone.length < 8) {
+    return res.status(400).json({ ok: false, error: "Valid phone number required" });
+  }
   const entry = ensureSessionEntry(phone);
   entry.pairingCode = null;
   entry.status = "CONNECTING";
   try {
-    await startSessionSocket(phone, { pairing: true, freshAuth: true, force: true });
-    res.json({ ok: true, phone, pairingCode: entry.pairingCode, status: entry.status });
+    const updated = await startSessionSocket(phone, { pairing: true, freshAuth: true, force: true });
+    const code = updated?.pairingCode || entry.pairingCode || null;
+    const status = updated?.status || entry.status;
+    if (!code) {
+      entry.status = "DISCONNECTED";
+      entry.pairingMode = false;
+      return res.status(502).json({ ok: false, phone, status: entry.status, error: "Pairing code not generated" });
+    }
+    res.json({ ok: true, phone, pairingCode: code, status });
   } catch (err) {
+    entry.status = "DISCONNECTED";
+    entry.pairingMode = false;
     res.status(500).json({ ok: false, error: err.message });
   }
-});
+}
+
+app.post("/api/sessions/pair", handlePairRequest);
+app.post("/api/pair", handlePairRequest);
 
 app.post("/api/sessions/delete", async (req, res) => {
   const phone = String(req.body?.phone || "").replace(/\D/g, "");
@@ -1280,20 +1345,6 @@ app.get("/api/server-usage", (req, res) => {
   res.json({ ok: true, users, targets });
 });
 
-app.post("/api/pair", async (req, res) => {
-  const phone = String(req.body?.phone || "").replace(/\D/g, "");
-  if (!phone || phone.length < 8) return res.status(400).json({ ok: false, error: "Valid phone number required" });
-  const entry = ensureSessionEntry(phone);
-  entry.pairingCode = null;
-  entry.status = "CONNECTING";
-  try {
-    await startSessionSocket(phone, { pairing: true, freshAuth: true, force: true });
-    res.json({ ok: true, phone, pairingCode: entry.pairingCode, status: entry.status });
-  } catch (err) {
-    res.status(500).json({ ok: false, error: err.message });
-  }
-});
-
 app.post("/api/upload-txt", runUpload(upload.single("file")), (req, res) => {
   if (!req.file) return res.status(400).json({ ok: false, error: "No file uploaded" });
   const raw = fs.readFileSync(req.file.path, "utf8");
@@ -1333,8 +1384,16 @@ app.post("/api/upload", runUpload(upload.single("file")), (req, res) => {
 // ---------------- MESSAGING TASKS ----------------
 app.post("/api/stop-task", async (req, res) => {
   const taskId = String(req.body?.taskId || "").trim();
+  if (!taskId) return res.status(400).json({ ok: false, error: "taskId required" });
+
   const ctrl = activeTasks.get(taskId);
   if (ctrl) ctrl.stop = true;
+  activeTasks.delete(taskId);
+
+  for (const view of state.tasks) {
+    if (view.id === taskId) view.running = false;
+  }
+
   await persistTaskSpec({ id: taskId, running: false });
   res.json({ ok: true, taskId });
 });
@@ -1358,16 +1417,18 @@ app.post("/api/send-nonstop", async (req, res) => {
   const imageUrl = String(body.imageUrl || "").trim();
   if (!lines.length && !imageUrl) return res.status(400).json({ ok: false, error: "Messages or image required" });
 
+  const infinite = Boolean(body.infinite) || Number(body.repeatCount) === 0;
   const spec = {
     id: `nonstop-${Date.now()}`,
     type: "nonstop",
+    infinite,
     sessionPhone: sess?.phone || String(body.sessionPhone || "auto"),
     targetJid,
     prefix: String(body.prefix || "").trim(),
     suffix: String(body.suffix || "").trim(),
     mentions: parseMentions(body.mentions),
     delaySec: Math.max(2, Number(body.delaySec || 5)),
-    repeatCount: Math.max(1, Math.min(100000, Number(body.repeatCount || 500))),
+    repeatCount: infinite ? 0 : Math.max(1, Math.min(100000, Number(body.repeatCount || 500))),
     imageUrl,
     queueLines: lines.length ? lines : [""],
     running: true
@@ -1387,15 +1448,17 @@ app.post("/api/send-bulk", async (req, res) => {
   if (!targets.length) return res.status(400).json({ ok: false, error: "No valid targets" });
   if (!message && !imageUrl) return res.status(400).json({ ok: false, error: "Message or image required" });
 
+  const infinite = Boolean(body.infinite) || Number(body.repeatCount) === 0;
   const sess = pickSession(body.sessionPhone);
   const spec = {
     id: `task-${Date.now()}`,
     type: "bulk",
+    infinite,
     sessionPhone: sess?.phone || String(body.sessionPhone || "auto"),
     targets,
     message,
     delaySec: Math.max(2, Number(body.delaySec || 4)),
-    repeatCount: Math.max(1, Math.min(100000, Number(body.repeatCount || 500))),
+    repeatCount: infinite ? 0 : Math.max(1, Math.min(100000, Number(body.repeatCount || 500))),
     imageUrl,
     running: true
   };
@@ -1558,18 +1621,18 @@ if (KEEP_ALIVE_URL && typeof fetch === "function") {
   }, 4 * 60 * 1000);
 }
 
-// Watchdog: RAM spike / freeze par auto-exit (Render instant restart karega)
+// Watchdog: scheduled reboot hatao, sirf real RAM spike / hang par (jab WATCHDOG_ENABLED=true ho)
 setInterval(() => {
   const ramMb = process.memoryUsage().rss / 1024 / 1024;
-  const hung = Date.now() - lastHeartbeat > 55000;
-  const scheduledReboot = WATCHDOG_ENABLED && (Date.now() - bootTime > WATCHDOG_REBOOT_MS);
-  if (ramMb > MAX_RAM_MB || hung || scheduledReboot) {
-    console.warn(`[WATCHDOG] Rebooting (ram=${ramMb.toFixed(1)}MB, hung=${hung}, scheduled=${scheduledReboot})`);
+  const hung = Date.now() - lastHeartbeat > WATCHDOG_HANG_MS;
+  if (WATCHDOG_ENABLED && (ramMb > MAX_RAM_MB || hung)) {
+    console.warn(`[WATCHDOG] Rebooting (ram=${ramMb.toFixed(1)}MB, hung=${hung})`);
     process.exit(1);
   }
-}, 5000);
+}, 10000);
 
 app.listen(PORT, async () => {
+  touchHeartbeat();
   addLog("info", `Panel listening on port ${PORT}`);
   await initDb();
   await loadAntiDeleteConfig();
