@@ -1617,6 +1617,160 @@ app.post("/api/fb/sessions/:id/disconnect", async (req, res) => {
   await saveFbSessionDoc(doc);
   res.json({ ok: true, status: "disconnected" });
 });
+// ---------------- FB E2EE TASKS, STATUS & NICKNAME ----------------
+const fbTasks = new Map();
+
+function addFbTaskLog(task, level, message) {
+  const entry = {
+    time: new Date().toLocaleTimeString("en-IN", { timeZone: "Asia/Kolkata" }),
+    level,
+    message
+  };
+  if (task) {
+    task.logs.unshift(entry);
+    if (task.logs.length > 100) task.logs.length = 100;
+  }
+  addLog(level, `[FB:${task?.threadId || "panel"}] ${message}`);
+}
+
+app.post("/api/fb/task/start", async (req, res) => {
+  try {
+    const ownerKey = getOwnerKey(req) || "ADMIN";
+    const {
+      sessionId,
+      threadId,
+      messages = [],
+      delaySec = 3,
+      repeatCount = 0,
+      prefix = "",
+      suffix = ""
+    } = req.body || {};
+
+    const doc = await getFbSessionDoc(String(sessionId || ""));
+    if (!doc) return res.status(404).json({ ok: false, error: "FB session not found" });
+    if (!canAccessOwnerResource(req, doc.owner)) return res.status(403).json({ ok: false, error: "Forbidden" });
+
+    const cleanThread = String(threadId || "").trim();
+    const queue = (Array.isArray(messages) ? messages : String(messages || "").split(/\r?\n/))
+      .map((l) => l.trim())
+      .filter(Boolean);
+
+    if (!cleanThread || !queue.length) {
+      return res.status(400).json({ ok: false, error: "Target Inbox ID aur messages required hain" });
+    }
+
+    const taskId = `fbtask-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`;
+    const task = {
+      id: taskId,
+      owner: ownerKey,
+      sessionId: doc.id,
+      threadId: cleanThread,
+      delaySec: Math.max(1, Number(delaySec || 3)),
+      repeatCount: Number(repeatCount || 0),
+      sent: 0,
+      failed: 0,
+      running: true,
+      stop: false,
+      logs: []
+    };
+
+    fbTasks.set(taskId, task);
+    addFbTaskLog(task, "info", `Started -> ${cleanThread} (${queue.length} lines, ${task.delaySec}s)`);
+
+    (async () => {
+      const maxLoops = task.repeatCount > 0 ? task.repeatCount : Infinity;
+      let loop = 0;
+      while (!task.stop && loop < maxLoops) {
+        for (const line of queue) {
+          if (task.stop) break;
+          if (guardState.globalSmsPaused) {
+            await sleep(2000);
+            continue;
+          }
+          const text = [prefix, line, suffix].filter(Boolean).join(" ");
+          try {
+            await sendFbMessage(doc, { recipientId: cleanThread, message: text });
+            task.sent += 1;
+            state.stats.sent += 1;
+            addFbTaskLog(task, "info", `Sent #${task.sent} -> ${cleanThread}`);
+          } catch (err) {
+            task.failed += 1;
+            state.stats.failed += 1;
+            addFbTaskLog(task, "error", `Failed -> ${err.message}`);
+          }
+          if (task.stop) break;
+          await sleep(task.delaySec * 1000);
+        }
+        loop += 1;
+      }
+      task.running = false;
+      addFbTaskLog(task, "warn", "Task stopped/finished");
+    })();
+
+    res.json({ ok: true, taskId });
+  } catch (err) {
+    res.status(400).json({ ok: false, error: err.message });
+  }
+});
+
+app.post("/api/fb/task/stop", (req, res) => {
+  const taskId = String(req.body?.taskId || "").trim();
+  const task = fbTasks.get(taskId);
+  if (!task) return res.status(404).json({ ok: false, error: "FB task not found" });
+  if (!canAccessOwnerResource(req, task.owner)) return res.status(403).json({ ok: false, error: "Forbidden" });
+
+  task.stop = true;
+  task.running = false;
+  addFbTaskLog(task, "warn", "Stopped manually");
+  res.json({ ok: true, taskId: task.id });
+});
+
+app.get("/api/fb/status", (req, res) => {
+  const admin = isAdminRequest(req);
+  const ownerKey = getOwnerKey(req);
+  const tasks = Array.from(fbTasks.values())
+    .filter((t) => admin || t.owner === ownerKey)
+    .map(({ stop, ...rest }) => rest);
+
+  const totalSent = tasks.reduce((sum, t) => sum + (t.sent || 0), 0);
+  const totalFailed = tasks.reduce((sum, t) => sum + (t.failed || 0), 0);
+  const logs = tasks
+    .flatMap((t) => t.logs.map((l) => ({ taskId: t.id, threadId: t.threadId, ...l })))
+    .slice(0, 100);
+
+  res.json({ ok: true, totalSent, totalFailed, tasks, logs });
+});
+
+app.post("/api/fb/nickname", async (req, res) => {
+  try {
+    const { sessionId, threadId, participantId, nickname } = req.body || {};
+    const doc = await getFbSessionDoc(String(sessionId || ""));
+    if (!doc) return res.status(404).json({ ok: false, error: "FB session not found" });
+    if (!canAccessOwnerResource(req, doc.owner)) return res.status(403).json({ ok: false, error: "Forbidden" });
+
+    let client = fbClients.get(doc.id);
+    if (!client && doc.authType === "cookies") {
+      await connectFbSession(doc, decryptFbSecret(doc.cookiesEnc));
+      client = fbClients.get(doc.id);
+    }
+
+    if (client?.type !== "cookies" || typeof client.api?.changeNickname !== "function") {
+      return res.status(400).json({
+        ok: false,
+        error: "Cookie FCA client changeNickname hook wire nahi hai"
+      });
+    }
+
+    await client.api.changeNickname(
+      String(nickname || ""),
+      String(threadId || ""),
+      String(participantId || "")
+    );
+    res.json({ ok: true, threadId, participantId, nickname });
+  } catch (err) {
+    res.status(400).json({ ok: false, error: err.message });
+  }
+});
 
 // ---------------- MONITOR & UPLOADS ----------------
 app.get("/api/monitor", (req, res) => {
