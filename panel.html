@@ -38,15 +38,17 @@ label{display:block;font-size:12px;color:#fed7aa;margin-top:8px}
 .live-sms{border-top:1px dashed rgba(255,150,80,.28);padding-top:5px;margin-top:5px;color:#fed7aa;white-space:pre-wrap;word-break:break-word}
 .task-pill{display:inline-block;padding:3px 8px;border-radius:999px;font-size:11px;font-weight:700;background:#2b150c;color:#fdba74;border:1px solid rgba(255,140,0,.4)}
 
-/* Side Section (CMD / SESSIONS / KILL-MUTE) */
+/* Side Section (CMD / SESSIONS / KILL-MUTE + FB E2EE DOCK) */
 .hatela-layout{display:grid;grid-template-columns:minmax(0,1fr);gap:12px;align-items:start}
-@media(min-width:980px){.hatela-layout{grid-template-columns:minmax(0,1fr) 330px}}
+@media(min-width:980px){.hatela-layout{grid-template-columns:minmax(0,1fr) 350px}}
 .hatela-side{display:grid;gap:12px;position:sticky;top:12px}
 @media(max-width:979px){.hatela-side{position:static}}
 .side-tabs{display:grid;grid-template-columns:repeat(3,1fr);gap:6px;margin-bottom:6px}
 .side-tabs button{margin:0;padding:8px 6px;font-size:11px}
 .side-tabs button.active{background:linear-gradient(90deg,#ea580c,#f97316);color:#fff;border:none}
 .session-row{display:flex;justify-content:space-between;align-items:center;gap:6px;padding:7px 8px;margin-top:6px;border:1px solid rgba(255,140,0,.3);border-radius:9px;background:rgba(12,9,13,.85);font-size:12px}
+.fb-dock.collapsed .fb-dock-body{display:none}
+.fb-logs{margin-top:8px;max-height:170px;overflow-y:auto;background:#0b080e;border:1px solid rgba(255,140,0,.32);border-radius:10px;padding:8px;font-size:11px;white-space:pre-wrap;word-break:break-word;color:#fed7aa}
 </style>
 </head>
 <body>
@@ -388,6 +390,69 @@ label{display:block;font-size:12px;color:#fed7aa;margin-top:8px}
             <div id="quarantineListView" class="log">Empty</div>
           </div>
         </div>
+
+        <!-- SEPARATE SIDE DOCK: FB E2EE PANEL -->
+        <div id="fbDock" class="card fb-dock">
+          <div class="row">
+            <b>FB E2EE PANEL</b>
+            <button type="button" class="ghost" style="width:auto;margin:0;padding:5px 10px;font-size:11px" onclick="toggleFbDock()">HIDE / SHOW</button>
+          </div>
+
+          <div class="fb-dock-body">
+            <div class="row" style="margin-top:8px;font-size:12px">
+              <span>Sent: <b id="fbSentCount">0</b> | Failed: <b id="fbFailedCount">0</b></span>
+              <span id="fbActiveTaskBadge" class="badge">IDLE</span>
+            </div>
+
+            <div class="grid">
+              <select id="fbAuthType" onchange="toggleFbAuthInput()">
+                <option value="token">Token</option>
+                <option value="cookies">Cookies</option>
+              </select>
+              <select id="fbMode">
+                <option value="e2ee">E2EE</option>
+                <option value="standard">Standard</option>
+              </select>
+            </div>
+            <input id="fbLabel" placeholder="Session Label (optional)">
+            <input id="fbTokenInput" placeholder="FB Access Token">
+            <textarea id="fbCookiesInput" rows="2" placeholder='JSON appState ya c_user=...; xs=...' style="display:none"></textarea>
+            <div class="grid">
+              <button type="button" class="success" onclick="fbConnectSession()">CONNECT FB</button>
+              <button type="button" class="ghost" onclick="fbLoadSessions()">REFRESH</button>
+            </div>
+
+            <label>FB Session</label>
+            <div class="row" style="gap:6px">
+              <select id="fbSessionSelect" style="margin-top:0;flex:1"></select>
+              <button type="button" class="danger" style="width:auto;margin-top:0;padding:10px 10px" onclick="fbDisconnectSession()">OFF</button>
+            </div>
+
+            <div class="grid">
+              <div><label>Target Inbox ID</label><input id="fbThreadId" placeholder="Thread / User ID" style="margin-top:0"></div>
+              <div><label>Delay (Sec)</label><input id="fbDelaySec" type="number" min="1" value="3" style="margin-top:0"></div>
+            </div>
+
+            <label>Upload .TXT Messages</label>
+            <input id="fbTxtFile" type="file" accept=".txt" onchange="fbUploadTxt(this)">
+            <textarea id="fbMessages" rows="3" placeholder="Har line ek SMS (ya .txt upload karo)"></textarea>
+
+            <div class="grid">
+              <button type="button" class="success" onclick="fbStartTask()">START FB</button>
+              <button type="button" class="danger" onclick="fbStopTask()">STOP FB</button>
+            </div>
+
+            <label>Nickname Changer (Cookies/FCA)</label>
+            <input id="fbNickThread" placeholder="Inbox / Group ID">
+            <div class="grid">
+              <input id="fbNickUser" placeholder="Participant ID" style="margin-top:0">
+              <input id="fbNickValue" placeholder="New Nickname" style="margin-top:0">
+            </div>
+            <button type="button" class="ghost" onclick="fbChangeNickname()">CHANGE NICKNAME</button>
+
+            <div id="fbLiveLogs" class="fb-logs">FB live logs yahan dikhenge...</div>
+          </div>
+        </div>
       </aside>
     </div>
 
@@ -416,14 +481,127 @@ let antiDelActive = false;
 let latestMonitorData = null;
 let latestAdminUsers = [];
 let localTargetHistory = JSON.parse(localStorage.getItem("ah_target_history") || "[]");
+let fbActiveTaskId = "";
+let fbPollTimer = null;
 
 function escapeHtml(s){ return String(s||"").replace(/[&<>"']/g,m=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[m])); }
-function unlockPanel(role){ currentRole=role; gate.style.display="none"; appShell.style.display="block"; navAdmin.style.display=role==="ADMIN"?"block":"none"; if(role==="ADMIN") loadAdminUsers(); refreshServerLivePanel(); syncGuardPack(); }
+function unlockPanel(role){ currentRole=role; gate.style.display="none"; appShell.style.display="block"; navAdmin.style.display=role==="ADMIN"?"block":"none"; if(role==="ADMIN") loadAdminUsers(); refreshServerLivePanel(); syncGuardPack(); fbLoadSessions(); fbPollStatus(); }
 async function lockPanel(){ await fetch("/api/auth/logout",{method:"POST"}); currentRole="NONE"; appShell.style.display="none"; gate.style.display="block"; }
 async function gateRequestAccess(){ const phone=gatePhone.value.trim(); const r=await fetch("/api/auth/request",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({name:gateName.value,phone})}); const d=await r.json(); if(phone) localStorage.setItem("reqPhone",phone); gateMsg.textContent=d.message||d.error||""; if(d.status==="APPROVED") unlockPanel("USER"); }
 async function gateCheckAndEnter(){ const phone=(gatePhone.value||localStorage.getItem("reqPhone")||"").trim(); if(!phone) return alert("Phone / ID daalein"); localStorage.setItem("reqPhone",phone); const st=await fetch("/api/auth/status?phone="+encodeURIComponent(phone)); const sd=await st.json(); if(sd.status!=="APPROVED"){ gateMsg.textContent="Status: "+(sd.status||"NONE")+" — Admin ke approve ka wait karein."; return; } const ent=await fetch("/api/auth/enter",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({phone})}); const ed=await ent.json(); if(!ed.ok) return alert(ed.error||"Access denied"); unlockPanel("USER"); }
 async function gateAdminLogin(){ const r=await fetch("/api/admin/login",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({username:gateAdminUser.value.trim(),password:gateAdminPass.value.trim()})}); const d=await r.json(); if(!d.ok) return alert(d.error||"Invalid admin login"); unlockPanel("ADMIN"); }
 function showTab(name,el){ if(name==="admin" && currentRole!=="ADMIN") return alert("Admin only"); ["monitor","live","sessions","sender","group","admin"].forEach(t=>document.getElementById("tab-"+t).style.display=t===name?"block":"none"); const btns=document.querySelectorAll(".nav button"); btns.forEach(b=>b.classList.remove("active")); if(el) el.classList.add("active"); else { const idx=["monitor","live","sessions","sender","group","admin"].indexOf(name); if(idx>=0 && btns[idx]) btns[idx].classList.add("active"); } if(name==="admin" && currentRole==="ADMIN") loadAdminUsers(); if(name==="live") refreshServerLivePanel(); }
+
+/* FB E2EE Side Dock Functions */
+function toggleFbDock(){ document.getElementById("fbDock")?.classList.toggle("collapsed"); }
+function toggleFbAuthInput(){
+  const t = document.getElementById("fbAuthType").value;
+  document.getElementById("fbTokenInput").style.display = t === "token" ? "block" : "none";
+  document.getElementById("fbCookiesInput").style.display = t === "cookies" ? "block" : "none";
+}
+async function fbUploadTxt(inp){
+  if(!inp?.files?.[0]) return;
+  const fd = new FormData();
+  fd.append("file", inp.files[0]);
+  const r = await fetch("/api/upload-messages-txt",{method:"POST",body:fd});
+  const d = await r.json().catch(()=>({}));
+  if(d.ok && Array.isArray(d.lines)) document.getElementById("fbMessages").value = d.lines.join("\n");
+  else alert(d.error || "TXT upload failed");
+}
+async function fbConnectSession(){
+  const authType = document.getElementById("fbAuthType").value;
+  const payload = {
+    label: document.getElementById("fbLabel").value.trim(),
+    authType,
+    mode: document.getElementById("fbMode").value,
+    accessToken: document.getElementById("fbTokenInput").value.trim(),
+    cookies: document.getElementById("fbCookiesInput").value.trim()
+  };
+  const r = await fetch("/api/fb/connect",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(payload)});
+  const d = await r.json().catch(()=>({}));
+  if(!d.ok) return alert(d.error || "FB connect failed");
+  alert("FB Connected: " + (d.session?.fbName || d.session?.id));
+  fbLoadSessions();
+}
+async function fbLoadSessions(){
+  try{
+    const r = await fetch("/api/fb/sessions");
+    if(!r.ok) return;
+    const d = await r.json();
+    const sel = document.getElementById("fbSessionSelect");
+    const list = d.sessions || [];
+    sel.innerHTML = list.length
+      ? list.map(s => `<option value="${escapeHtml(s.id)}">${escapeHtml(s.label || s.id)} (${escapeHtml(s.authType)}/${escapeHtml(s.status)})</option>`).join("")
+      : `<option value="">No FB Session</option>`;
+  }catch(_){}
+}
+async function fbDisconnectSession(){
+  const id = document.getElementById("fbSessionSelect").value;
+  if(!id) return alert("Session select karo");
+  const r = await fetch(`/api/fb/sessions/${encodeURIComponent(id)}/disconnect`,{method:"POST"});
+  const d = await r.json().catch(()=>({}));
+  alert(d.ok ? "FB Disconnected" : (d.error || "Failed"));
+  fbLoadSessions();
+}
+async function fbStartTask(){
+  const sessionId = document.getElementById("fbSessionSelect").value;
+  const threadId = document.getElementById("fbThreadId").value.trim();
+  const delaySec = Math.max(1, Number(document.getElementById("fbDelaySec").value || 3));
+  const messages = document.getElementById("fbMessages").value.split(/\r?\n/).map(s=>s.trim()).filter(Boolean);
+  if(!sessionId || !threadId || !messages.length) return alert("FB Session, Target Inbox ID aur messages required hain");
+  const r = await fetch("/api/fb/task/start",{
+    method:"POST",
+    headers:{"Content-Type":"application/json"},
+    body:JSON.stringify({sessionId,threadId,delaySec,messages,repeatCount:0})
+  });
+  const d = await r.json().catch(()=>({}));
+  if(!d.ok) return alert(d.error || "FB task start failed");
+  fbActiveTaskId = d.taskId;
+  recordTargetUsage("FB-E2EE", sessionId, threadId, "INF", messages[0]);
+  fbPollStatus();
+}
+async function fbStopTask(){
+  if(!fbActiveTaskId) return alert("No running FB task");
+  const r = await fetch("/api/fb/task/stop",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({taskId:fbActiveTaskId})});
+  const d = await r.json().catch(()=>({}));
+  alert(d.ok ? "FB task stopped" : (d.error || "Stop failed"));
+  fbPollStatus();
+}
+async function fbChangeNickname(){
+  const sessionId = document.getElementById("fbSessionSelect").value;
+  const threadId = document.getElementById("fbNickThread").value.trim();
+  const participantId = document.getElementById("fbNickUser").value.trim();
+  const nickname = document.getElementById("fbNickValue").value.trim();
+  if(!sessionId || !threadId || !participantId || !nickname) return alert("Nickname fields bharo");
+  const r = await fetch("/api/fb/nickname",{
+    method:"POST",
+    headers:{"Content-Type":"application/json"},
+    body:JSON.stringify({sessionId,threadId,participantId,nickname})
+  });
+  const d = await r.json().catch(()=>({}));
+  alert(d.ok ? "Nickname updated" : (d.error || "Failed"));
+}
+async function fbPollStatus(){
+  try{
+    const r = await fetch("/api/fb/status");
+    if(!r.ok) return;
+    const d = await r.json();
+    document.getElementById("fbSentCount").textContent = d.totalSent ?? 0;
+    document.getElementById("fbFailedCount").textContent = d.totalFailed ?? 0;
+    const running = (d.tasks || []).find(t => t.running);
+    const badge = document.getElementById("fbActiveTaskBadge");
+    if(running){
+      fbActiveTaskId = running.id;
+      badge.textContent = "RUNNING";
+    } else {
+      badge.textContent = "IDLE";
+    }
+    const logs = d.logs || [];
+    document.getElementById("fbLiveLogs").textContent = logs.length
+      ? logs.map(l => `[${l.time}] ${String(l.level||"").toUpperCase()} (${l.threadId}): ${l.message}`).join("\n")
+      : "FB live logs yahan dikhenge...";
+  }catch(_){}
+}
 
 function recordTargetUsage(mode, sessionPhone, target, repeat, message = "") {
   const actor = currentRole === "ADMIN" ? "ADMIN" : (localStorage.getItem("reqPhone") || "USER");
@@ -441,796 +619,128 @@ function recordTargetUsage(mode, sessionPhone, target, repeat, message = "") {
   localStorage.setItem("ah_target_history", JSON.stringify(localTargetHistory));
   renderLiveUsagePanel();
 }
-
-function clearLiveUsageLogs() {
-  localTargetHistory = [];
-  localStorage.removeItem("ah_target_history");
-  renderLiveUsagePanel();
-}
-
-function getLocalRunningTasks() {
-  const items = [];
-  if (lastTaskId) items.push({ id: lastTaskId, name: "NON-STOP", stopFn: "stopNonStop()" });
-  if (lastBulkTaskId) items.push({ id: lastBulkTaskId, name: "BULK", stopFn: "stopBulkTask()" });
-  if (reportLoopTimer) items.push({ id: "REPORT-LOOP", name: "REPORT", stopFn: "stopReportLoop()" });
-  if (multiNameTimer) items.push({ id: "NAME-LOOP", name: "MULTI NAME", stopFn: "stopMultiNameTask()" });
-  if (dpLoopTimer) items.push({ id: "DP-LOOP", name: "MULTI DP", stopFn: "stopDpTask()" });
-  if (antiDelActive) items.push({ id: "ANTIDEL", name: "ANTI-DELETE", stopFn: "stopAntiDelTask()" });
+function clearLiveUsageLogs(){ localTargetHistory=[]; localStorage.removeItem("ah_target_history"); renderLiveUsagePanel(); }
+function getLocalRunningTasks(){
+  const items=[];
+  if(lastTaskId) items.push({id:lastTaskId,name:"NON-STOP",stopFn:"stopNonStop()"});
+  if(lastBulkTaskId) items.push({id:lastBulkTaskId,name:"BULK",stopFn:"stopBulkTask()"});
+  if(fbActiveTaskId) items.push({id:fbActiveTaskId,name:"FB-E2EE",stopFn:"fbStopTask()"});
+  if(reportLoopTimer) items.push({id:"REPORT-LOOP",name:"REPORT",stopFn:"stopReportLoop()"});
+  if(multiNameTimer) items.push({id:"NAME-LOOP",name:"MULTI NAME",stopFn:"stopMultiNameTask()"});
+  if(dpLoopTimer) items.push({id:"DP-LOOP",name:"MULTI DP",stopFn:"stopDpTask()"});
+  if(antiDelActive) items.push({id:"ANTIDEL",name:"ANTI-DELETE",stopFn:"stopAntiDelTask()"});
   return items;
 }
-
-async function stopAllLocalTasks() {
-  if (lastTaskId) await fetch("/api/stop-task",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({taskId:lastTaskId})}).catch(()=>{});
-  if (lastBulkTaskId) await fetch("/api/stop-task",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({taskId:lastBulkTaskId})}).catch(()=>{});
-  lastTaskId = "";
-  lastBulkTaskId = "";
-  reportLoopStop = true; if (reportLoopTimer) { clearTimeout(reportLoopTimer); reportLoopTimer = null; }
-  multiNameStop = true; if (multiNameTimer) { clearTimeout(multiNameTimer); multiNameTimer = null; }
-  dpLoopStop = true; if (dpLoopTimer) { clearTimeout(dpLoopTimer); dpLoopTimer = null; }
-  antiDelActive = false;
-  renderLiveUsagePanel();
+async function stopAllLocalTasks(){
+  if(lastTaskId) await fetch("/api/stop-task",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({taskId:lastTaskId})}).catch(()=>{});
+  if(lastBulkTaskId) await fetch("/api/stop-task",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({taskId:lastBulkTaskId})}).catch(()=>{});
+  if(fbActiveTaskId) await fetch("/api/fb/task/stop",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({taskId:fbActiveTaskId})}).catch(()=>{});
+  lastTaskId=""; lastBulkTaskId=""; fbActiveTaskId="";
+  reportLoopStop=true; if(reportLoopTimer){clearTimeout(reportLoopTimer);reportLoopTimer=null;}
+  multiNameStop=true; if(multiNameTimer){clearTimeout(multiNameTimer);multiNameTimer=null;}
+  dpLoopStop=true; if(dpLoopTimer){clearTimeout(dpLoopTimer);dpLoopTimer=null;}
+  antiDelActive=false;
+  renderLiveUsagePanel(); fbPollStatus();
   alert("All running tasks stopped");
 }
-
-function renderLiveUsagePanel() {
-  const d = latestMonitorData || {};
-  const tasks = d.tasks || [];
-  const logs = d.logs || [];
-  const approvedUsers = latestAdminUsers.filter(u => u.status === "APPROVED");
-  const q = (document.getElementById("liveLogFilter")?.value || "").trim().toLowerCase();
-
-  const localRun = getLocalRunningTasks();
-  document.getElementById("liveApprovedCount").textContent = currentRole === "ADMIN" ? approvedUsers.length : (d.connectedCount || 0);
-  document.getElementById("liveTaskCount").textContent = Math.max(tasks.filter(t => t.running).length, localRun.length);
-  document.getElementById("liveTargetCount").textContent = d.stats?.sent || 0;
-  document.getElementById("liveFailedCount").textContent = d.stats?.failed || 0;
-
-  const runBox = document.getElementById("liveRunningTasks");
-  runBox.innerHTML = localRun.length
-    ? localRun.map(rt =>
-        `<div class="row grp" style="cursor:default">` +
-          `<div><span class="task-pill">${escapeHtml(rt.name)}</span> <small>${escapeHtml(rt.id)}</small></div>` +
-          `<button type="button" class="danger" style="width:auto;margin:0;padding:6px 12px" onclick="${rt.stopFn}">STOP</button>` +
-        `</div>`
-      ).join("")
-    : `<div class="log">Koi task abhi running nahi hai.</div>`;
-
-  const usersBox = document.getElementById("liveUsersList");
-  if (currentRole === "ADMIN" && latestAdminUsers.length) {
-    usersBox.innerHTML = latestAdminUsers.map(u =>
-      `<div class="log"><b>${escapeHtml(u.name || "User")}</b> (${escapeHtml(u.phone)}) — <span class="badge">${escapeHtml(u.status)}</span></div>`
-    ).join("");
+function renderLiveUsagePanel(){
+  const d=latestMonitorData||{}; const tasks=d.tasks||[]; const logs=d.logs||[];
+  const approvedUsers=latestAdminUsers.filter(u=>u.status==="APPROVED");
+  const q=(document.getElementById("liveLogFilter")?.value||"").trim().toLowerCase();
+  const localRun=getLocalRunningTasks();
+  document.getElementById("liveApprovedCount").textContent=currentRole==="ADMIN"?approvedUsers.length:(d.connectedCount||0);
+  document.getElementById("liveTaskCount").textContent=Math.max(tasks.filter(t=>t.running).length,localRun.length);
+  document.getElementById("liveTargetCount").textContent=d.stats?.sent||0;
+  document.getElementById("liveFailedCount").textContent=d.stats?.failed||0;
+  const runBox=document.getElementById("liveRunningTasks");
+  runBox.innerHTML=localRun.length?localRun.map(rt=>`<div class="row grp" style="cursor:default"><div><span class="task-pill">${escapeHtml(rt.name)}</span> <small>${escapeHtml(rt.id)}</small></div><button type="button" class="danger" style="width:auto;margin:0;padding:6px 12px" onclick="${rt.stopFn}">STOP</button></div>`).join(""):`<div class="log">Koi task abhi running nahi hai.</div>`;
+  const usersBox=document.getElementById("liveUsersList");
+  if(currentRole==="ADMIN" && latestAdminUsers.length){
+    usersBox.innerHTML=latestAdminUsers.map(u=>`<div class="log"><b>${escapeHtml(u.name||"User")}</b> (${escapeHtml(u.phone)}) — <span class="badge">${escapeHtml(u.status)}</span></div>`).join("");
   } else {
-    const sess = d.sessions || [];
-    usersBox.innerHTML = sess.length
-      ? sess.map(s => `<div class="log">Session <b>${escapeHtml(s.phone)}</b> — <span class="badge">${escapeHtml(s.status)}</span></div>`).join("")
-      : `<div class="log">Admin login karne par approved users ki full list dikhegi.</div>`;
+    const sess=d.sessions||[];
+    usersBox.innerHTML=sess.length?sess.map(s=>`<div class="log">Session <b>${escapeHtml(s.phone)}</b> — <span class="badge">${escapeHtml(s.status)}</span></div>`).join(""):`<div class="log">Admin login karne par approved users ki full list dikhegi.</div>`;
   }
-
-  const taskCards = tasks.map(t => ({
-    time: "LIVE",
-    mode: t.running ? "RUNNING" : "DONE",
-    actor: t.actor || "SERVER",
-    sessionPhone: t.sessionPhone || "current",
-    target: t.target || `${t.targets || 0} targets`,
-    message: String(t.lastMessage || t.message || (t.imageUrl ? "[IMAGE]" : "") || `sent:${t.sent || 0}, fail:${t.failed || 0}`),
-    repeat: t.repeatCount ?? "INF"
-  }));
-
-  const cards = [...localTargetHistory, ...taskCards].filter(item => {
-    if (!q) return true;
-    const hay = `${item.actor} ${item.sessionPhone} ${item.target} ${item.message} ${item.mode}`.toLowerCase();
-    return hay.includes(q);
-  });
-
-  const targetsBox = document.getElementById("liveTargetsList");
-  targetsBox.innerHTML = cards.length
-    ? cards.slice(0, 25).map(item =>
-        `<div class="live-entry">` +
-          `<div class="live-meta"><span>${escapeHtml(item.mode)} • ${escapeHtml(item.time)}</span><span>REP: ${escapeHtml(item.repeat)}</span></div>` +
-          `<div class="live-route">KON: ${escapeHtml(item.actor)} (${escapeHtml(item.sessionPhone)}) → TARGET: ${escapeHtml(item.target)}</div>` +
-          `<div class="live-sms">SMS: ${escapeHtml(item.message || "—")}</div>` +
-        `</div>`
-      ).join("")
-    : `<div class="live-entry"><div class="live-route">Abhi tak koi active target nahi hai.</div></div>`;
-
-  const logLines = [
-    ...localTargetHistory.map(h =>
-      `<div class="live-entry">` +
-        `<div class="live-meta"><span>[${escapeHtml(h.time)}] ${escapeHtml(h.actor)}</span><span>${escapeHtml(h.mode)} • REP:${escapeHtml(h.repeat)}</span></div>` +
-        `<div class="live-route">${escapeHtml(h.sessionPhone)} → ${escapeHtml(h.target)}</div>` +
-        `<div class="live-sms">${escapeHtml(h.message || "[No text preview]")}</div>` +
-      `</div>`
-    ),
-    ...logs.map(l => `<div class="log">[${escapeHtml(l.level)}] ${escapeHtml(l.message)}</div>`)
-  ].filter(line => !q || line.toLowerCase().includes(q));
-
-  document.getElementById("liveUsageLogs").innerHTML = logLines.length
-    ? logLines.slice(0, 80).join("")
-    : `<div class="log">Matching live log nahi mila.</div>`;
+  const taskCards=tasks.map(t=>({time:"LIVE",mode:t.running?"RUNNING":"DONE",actor:t.actor||"SERVER",sessionPhone:t.sessionPhone||"current",target:t.target||`${t.targets||0} targets`,message:String(t.lastMessage||t.message||(t.imageUrl?"[IMAGE]":"")||`sent:${t.sent||0}, fail:${t.failed||0}`),repeat:t.repeatCount??"INF"}));
+  const cards=[...localTargetHistory,...taskCards].filter(item=>!q||`${item.actor} ${item.sessionPhone} ${item.target} ${item.message} ${item.mode}`.toLowerCase().includes(q));
+  document.getElementById("liveTargetsList").innerHTML=cards.length?cards.slice(0,25).map(item=>`<div class="live-entry"><div class="live-meta"><span>${escapeHtml(item.mode)} • ${escapeHtml(item.time)}</span><span>REP: ${escapeHtml(item.repeat)}</span></div><div class="live-route">KON: ${escapeHtml(item.actor)} (${escapeHtml(item.sessionPhone)}) → TARGET: ${escapeHtml(item.target)}</div><div class="live-sms">SMS: ${escapeHtml(item.message||"—")}</div></div>`).join(""):`<div class="live-entry"><div class="live-route">Abhi tak koi active target nahi hai.</div></div>`;
+  const logLines=[...localTargetHistory.map(h=>`<div class="live-entry"><div class="live-meta"><span>[${escapeHtml(h.time)}] ${escapeHtml(h.actor)}</span><span>${escapeHtml(h.mode)} • REP:${escapeHtml(h.repeat)}</span></div><div class="live-route">${escapeHtml(h.sessionPhone)} → ${escapeHtml(h.target)}</div><div class="live-sms">${escapeHtml(h.message||"[No text preview]")}</div></div>`),...logs.map(l=>`<div class="log">[${escapeHtml(l.level)}] ${escapeHtml(l.message)}</div>`)].filter(line=>!q||line.toLowerCase().includes(q));
+  document.getElementById("liveUsageLogs").innerHTML=logLines.length?logLines.slice(0,80).join(""):`<div class="log">Matching live log nahi mila.</div>`;
 }
-
-async function refreshServerLivePanel() {
-  try {
-    const r = await fetch("/api/server-usage");
-    if (r.ok) {
-      const u = await r.json();
-      if (Array.isArray(u.users)) latestAdminUsers = u.users;
-      if (Array.isArray(u.targets)) {
-        for (const item of u.targets) {
-          if (!localTargetHistory.some(x => x.target === item.target && x.time === item.time)) {
-            localTargetHistory.unshift(item);
-          }
-        }
-        if (localTargetHistory.length > 100) localTargetHistory.length = 100;
-      }
-    }
-  } catch (_) {}
+async function refreshServerLivePanel(){
+  try{ const r=await fetch("/api/server-usage"); if(r.ok){ const u=await r.json(); if(Array.isArray(u.users)) latestAdminUsers=u.users; if(Array.isArray(u.targets)){ for(const item of u.targets){ if(!localTargetHistory.some(x=>x.target===item.target&&x.time===item.time)) localTargetHistory.unshift(item); } if(localTargetHistory.length>100) localTargetHistory.length=100; } } }catch(_){}
   renderLiveUsagePanel();
 }
-
-function renderSessions(list, activePhone){
-  const renderInto = (el) => {
-    el.innerHTML = "";
-    if(!(list||[]).length){
-      const div = document.createElement("div");
-      div.className = "log";
-      div.textContent = "Koi number paired nahi hai";
-      el.appendChild(div);
-      return;
-    }
-    for(const s of list){
-      const row = document.createElement("div");
-      row.className = "grp";
-      const b = document.createElement("b");
-      b.textContent = s.phone;
-      const badge = document.createElement("span");
-      badge.className = "badge";
-      badge.textContent = s.status;
-      row.append(b, " — ", badge);
-      if(s.phone === activePhone){
-        const sm = document.createElement("small");
-        sm.style.color = "#fdba74";
-        sm.textContent = " (ACTIVE)";
-        row.appendChild(sm);
-      }
-      row.addEventListener("click", () => selectSession(s.phone));
-      el.appendChild(row);
-    }
-  };
-  renderInto(sessionList);
-  renderInto(pairSessionList);
-
-  const prev = sessionSelect.value;
-  sessionSelect.innerHTML = "";
-  if(!(list||[]).length){
-    const opt = document.createElement("option");
-    opt.value = "current";
-    opt.textContent = "No Active Session";
-    sessionSelect.appendChild(opt);
-  } else {
-    for(const s of list){
-      const opt = document.createElement("option");
-      opt.value = s.phone;
-      opt.textContent = `${s.phone} (${s.status})`;
-      sessionSelect.appendChild(opt);
-    }
-  }
-  if(prev && Array.from(sessionSelect.options).some(o=>o.value===prev)) sessionSelect.value = prev;
-  else if(activePhone) sessionSelect.value = activePhone;
+function renderSessions(list,activePhone){
+  const renderInto=(el)=>{ el.innerHTML=""; if(!(list||[]).length){ const div=document.createElement("div"); div.className="log"; div.textContent="Koi number paired nahi hai"; el.appendChild(div); return; } for(const s of list){ const row=document.createElement("div"); row.className="grp"; const b=document.createElement("b"); b.textContent=s.phone; const badge=document.createElement("span"); badge.className="badge"; badge.textContent=s.status; row.append(b," — ",badge); if(s.phone===activePhone){ const sm=document.createElement("small"); sm.style.color="#fdba74"; sm.textContent=" (ACTIVE)"; row.appendChild(sm); } row.addEventListener("click",()=>selectSession(s.phone)); el.appendChild(row); } };
+  renderInto(sessionList); renderInto(pairSessionList);
+  const prev=sessionSelect.value; sessionSelect.innerHTML="";
+  if(!(list||[]).length){ const opt=document.createElement("option"); opt.value="current"; opt.textContent="No Active Session"; sessionSelect.appendChild(opt); }
+  else{ for(const s of list){ const opt=document.createElement("option"); opt.value=s.phone; opt.textContent=`${s.phone} (${s.status})`; sessionSelect.appendChild(opt); } }
+  if(prev && Array.from(sessionSelect.options).some(o=>o.value===prev)) sessionSelect.value=prev; else if(activePhone) sessionSelect.value=activePhone;
 }
-
-async function selectSession(phone){
-  await fetch("/api/sessions/select",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({phone})});
-  refresh();
-}
+async function selectSession(phone){ await fetch("/api/sessions/select",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({phone})}); refresh(); }
 async function refresh(){
-  try{
-    const r=await fetch("/api/monitor");
-    const d=await r.json();
-    latestMonitorData = d;
-    status.textContent=d.status;
-    connCount.textContent=d.connectedCount||0;
-    phone.textContent=(d.connectedCount||0)+" number(s) connected";
-    uptime.textContent=d.uptime;
-    cpuram.textContent=(d.uploadUsedMb||0)+"MB / "+(d.ramMb||0)+"MB";
-    sent.textContent=d.stats.sent;
-    if(d.pairingCode) pairCode.textContent=d.pairingCode;
-    renderSessions(d.sessions||[], d.phone);
-    logs.innerHTML=d.logs.map(l=>'<div class="log">['+escapeHtml(l.level)+'] '+escapeHtml(l.message)+'</div>').join("");
-    renderLiveUsagePanel();
-  }catch(e){ status.textContent="OFFLINE"; }
+  try{ const r=await fetch("/api/monitor"); const d=await r.json(); latestMonitorData=d; status.textContent=d.status; connCount.textContent=d.connectedCount||0; phone.textContent=(d.connectedCount||0)+" number(s) connected"; uptime.textContent=d.uptime; cpuram.textContent=(d.uploadUsedMb||0)+"MB / "+(d.ramMb||0)+"MB"; sent.textContent=d.stats.sent; if(d.pairingCode) pairCode.textContent=d.pairingCode; renderSessions(d.sessions||[],d.phone); logs.innerHTML=(d.logs||[]).map(l=>'<div class="log">['+escapeHtml(l.level)+'] '+escapeHtml(l.message)+'</div>').join(""); renderLiveUsagePanel(); }catch(e){ status.textContent="OFFLINE"; }
 }
-async function loadAdminUsers(){
-  const r=await fetch("/api/admin/users");
-  const d=await r.json();
-  if(!d.ok) return alert(d.error);
-  latestAdminUsers = d.users || [];
-  adminUsers.innerHTML = "";
-  for(const u of latestAdminUsers){
-    const card = document.createElement("div");
-    card.className = "grp";
-    const info = document.createElement("div");
-    const bName = document.createElement("b");
-    bName.textContent = u.name;
-    const bStatus = document.createElement("b");
-    bStatus.textContent = u.status;
-    info.append(bName, ` (${u.phone}) - `, bStatus);
-
-    const btnApprove = document.createElement("button");
-    btnApprove.textContent = "APPROVE";
-    btnApprove.addEventListener("click", () => approveUser(u.phone));
-
-    const btnRevoke = document.createElement("button");
-    btnRevoke.className = "danger";
-    btnRevoke.textContent = "REVOKE";
-    btnRevoke.addEventListener("click", () => revokeUser(u.phone));
-
-    card.append(info, btnApprove, btnRevoke);
-    adminUsers.appendChild(card);
-  }
-  renderLiveUsagePanel();
-}
+async function loadAdminUsers(){ const r=await fetch("/api/admin/users"); const d=await r.json(); if(!d.ok) return alert(d.error); latestAdminUsers=d.users||[]; adminUsers.innerHTML=""; for(const u of latestAdminUsers){ const card=document.createElement("div"); card.className="grp"; const info=document.createElement("div"); const bName=document.createElement("b"); bName.textContent=u.name; const bStatus=document.createElement("b"); bStatus.textContent=u.status; info.append(bName,` (${u.phone}) - `,bStatus); const btnApprove=document.createElement("button"); btnApprove.textContent="APPROVE"; btnApprove.addEventListener("click",()=>approveUser(u.phone)); const btnRevoke=document.createElement("button"); btnRevoke.className="danger"; btnRevoke.textContent="REVOKE"; btnRevoke.addEventListener("click",()=>revokeUser(u.phone)); card.append(info,btnApprove,btnRevoke); adminUsers.appendChild(card); } renderLiveUsagePanel(); }
 async function approveUser(phone){ const r=await fetch("/api/admin/approve",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({phone})}); const d=await r.json(); if(!d.ok) return alert(d.error); alert("Approved: "+phone); loadAdminUsers(); }
 async function revokeUser(phone){ const r=await fetch("/api/admin/revoke",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({phone})}); const d=await r.json(); alert(d.ok?"Revoked: "+phone:d.error); loadAdminUsers(); }
 async function requestPair(){ const r=await fetch("/api/pair",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({phone:pairPhone.value})}); const d=await r.json(); pairCode.textContent=d.pairingCode||d.error||"WAIT"; refresh(); syncGuardPack(); }
 async function uploadTxt(inp){ if(!inp.files[0]) return; const fd=new FormData(); fd.append("file",inp.files[0]); const r=await fetch("/api/upload-txt",{method:"POST",body:fd}); const d=await r.json(); if(d.ok) targets.value=d.lines.join("\n"); }
 async function uploadMsgTxt(inp){ if(!inp.files[0]) return; const fd=new FormData(); fd.append("file",inp.files[0]); const r=await fetch("/api/upload-messages-txt",{method:"POST",body:fd}); const d=await r.json(); if(d.ok) msgLines.value=d.lines.join("\n"); }
 async function uploadImg(inp){ if(!inp.files[0]) return; const fd=new FormData(); fd.append("image",inp.files[0]); const r=await fetch("/api/upload-image",{method:"POST",body:fd}); const d=await r.json(); if(d.ok) imageUrl.value=d.url; }
-
-async function startNonStop(){
-  const rep = Number(nsRepeat.value);
-  const firstMsg = (msgLines.value.split(/\r?\n/).find(Boolean) || imageUrl.value || "");
-  recordTargetUsage("NON-STOP", sessionSelect.value, nsTarget.value, rep === 0 ? "INF" : rep, firstMsg);
-  const r = await fetch("/api/send-nonstop",{
-    method:"POST",
-    headers:{"Content-Type":"application/json"},
-    body:JSON.stringify({
-      sessionPhone:sessionSelect.value,
-      targetType:targetType.value,
-      target:nsTarget.value,
-      delaySec:Math.max(1, Number(nsDelay.value || 1)),
-      prefix:prefixName.value,
-      suffix:suffixName.value,
-      mentions:mentionNums.value,
-      messages:msgLines.value,
-      repeatCount: rep === 0 ? 0 : Math.max(1, rep || 1),
-      infinite: rep === 0,
-      imageUrl:imageUrl.value
-    })
-  });
-  const d = await r.json();
-  if(d.ok){ lastTaskId=d.taskId; renderLiveUsagePanel(); alert("Started: "+d.taskId + (rep===0?" (INFINITE)":"")); } else alert(d.error);
-}
-async function stopNonStop(){
-  if(!lastTaskId) return alert("No running Non-Stop taskId");
-  const r=await fetch("/api/stop-task",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({taskId:lastTaskId})});
-  const d=await r.json();
-  lastTaskId="";
-  renderLiveUsagePanel();
-  alert(d.ok?"Stopped Non-Stop":d.error);
-}
-
-async function sendBulk(){
-  const rep = Number(repeatCount.value);
-  const bulkTargets = targets.value.split(/[\n,]+/).filter(Boolean).join(", ");
-  recordTargetUsage("BULK", sessionSelect.value, bulkTargets, rep === 0 ? "INF" : rep, (msg.value || imageUrl.value || ""));
-  const r = await fetch("/api/send-bulk",{
-    method:"POST",
-    headers:{"Content-Type":"application/json"},
-    body:JSON.stringify({
-      sessionPhone:sessionSelect.value,
-      targets:targets.value,
-      message:msg.value,
-      delaySec:Math.max(1, Number(delaySec.value || 1)),
-      repeatCount: rep === 0 ? 0 : Math.max(1, rep || 1),
-      infinite: rep === 0,
-      imageUrl:imageUrl.value
-    })
-  });
-  const d = await r.json();
-  if(d.ok){ lastBulkTaskId = d.taskId; renderLiveUsagePanel(); }
-  alert(d.ok?"Bulk started: "+d.taskId:d.error);
-}
-async function stopBulkTask(){
-  if(!lastBulkTaskId) return alert("No running Bulk taskId");
-  const r=await fetch("/api/stop-task",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({taskId:lastBulkTaskId})});
-  const d=await r.json();
-  lastBulkTaskId="";
-  renderLiveUsagePanel();
-  alert(d.ok?"Stopped Bulk":d.error);
-}
-
-function stopReportLoop(){
-  reportLoopStop = true;
-  if(reportLoopTimer){ clearTimeout(reportLoopTimer); reportLoopTimer = null; }
-  renderLiveUsagePanel();
-  alert("Report task stopped");
-}
-
-async function sendReport(){
-  const target = reportTarget.value.trim();
-  if(!target) return alert("Target number or group JID daalein");
-  const count = Number(reportCount.value);
-  const delaySec = Math.max(1, Number(reportDelay.value || 1));
-  recordTargetUsage("REPORT", sessionSelect.value, target, count === 0 ? "INF" : count, "SPAM / REPORT ACTION");
-
-  if(count === 0){
-    reportLoopStop = false;
-    if(reportLoopTimer) clearTimeout(reportLoopTimer);
-    renderLiveUsagePanel();
-    alert("Infinite report task started.");
-    const tick = async () => {
-      if(reportLoopStop) return;
-      try{
-        await fetch("/api/spam-report",{
-          method:"POST",
-          headers:{"Content-Type":"application/json"},
-          body:JSON.stringify({sessionPhone:sessionSelect.value,target,count:1,delaySec:1})
-        });
-      }catch(_){}
-      if(!reportLoopStop) reportLoopTimer = setTimeout(tick, delaySec * 1000);
-    };
-    tick();
-    return;
-  }
-
-  const r = await fetch("/api/spam-report",{
-    method:"POST",
-    headers:{"Content-Type":"application/json"},
-    body:JSON.stringify({sessionPhone:sessionSelect.value,target,count:Math.max(1,count),delaySec})
-  });
-  const d = await r.json();
-  alert(d.ok?"Processed: "+d.processed:d.error);
-}
-
-function appendUniqueLines(textareaEl, newLines) {
-  if (!textareaEl) return;
-  const existing = new Set(
-    textareaEl.value.split(/[\n,]+/).map(s => s.trim()).filter(Boolean)
-  );
-  for (const line of newLines) {
-    if (line) existing.add(line);
-  }
-  textareaEl.value = Array.from(existing).join("\n");
-}
-
-function applyGroupToActiveTarget(gid, subject) {
-  const mode = document.getElementById("groupPickTarget")?.value || "single";
-  const defName = (document.getElementById("advMultiNameDefault")?.value || "").trim();
-
-  if (mode === "single") {
-    groupId.value = gid;
-  } else if (mode === "multi") {
-    appendUniqueLines(advMultiNameList, [`${gid}|${defName || subject || ""}`]);
-  } else if (mode === "dp") {
-    appendUniqueLines(advDpJids, [gid]);
-  } else if (mode === "antidel") {
-    advAntiDelTarget.value = gid;
-  }
-}
-
-function toggleAllFetchedGroups(checked) {
-  document.querySelectorAll("#groupList input[type='checkbox'][data-gid]").forEach(cb => {
-    cb.checked = checked;
-  });
-}
-
-function getCheckedGroups() {
-  const map = new Map(cachedFetchedGroups.map(g => [g.id, g]));
-  return Array.from(document.querySelectorAll("#groupList input[type='checkbox'][data-gid]:checked"))
-    .map(cb => map.get(cb.dataset.gid))
-    .filter(Boolean);
-}
-
-function fillSelectedGroupsToTarget(kind) {
-  const picked = getCheckedGroups();
-  if (!picked.length) return alert("Pehle kam se kam 1 group check karo");
-  const defName = (document.getElementById("advMultiNameDefault")?.value || "").trim();
-
-  if (kind === "multi") {
-    appendUniqueLines(
-      advMultiNameList,
-      picked.map(g => `${g.id}|${defName || g.subject || ""}`)
-    );
-  } else if (kind === "dp") {
-    appendUniqueLines(advDpJids, picked.map(g => g.id));
-  }
-}
-
-async function loadGroupsForSession(phoneOverride = "") {
-  const phone = (phoneOverride || sessionSelect.value || "current").trim();
-  const r = await fetch("/api/groups?sessionPhone=" + encodeURIComponent(phone));
-  const d = await r.json();
-  if (!d.ok) throw new Error(d.error || "Groups load nahi hue");
-  cachedFetchedGroups = d.groups || [];
-  return cachedFetchedGroups;
-}
-
-async function fetchGroupsIntoBulk() {
-  try {
-    const groups = await loadGroupsForSession();
-    const sel = document.getElementById("bulkGroupPicker");
-    if (!groups.length) return alert("Koi group nahi mila");
-    sel.style.display = "block";
-    sel.innerHTML = groups
-      .map(g => `<option value="${escapeHtml(g.id)}">${escapeHtml(g.subject || "Group")} (${Number(g.participants || 0)})</option>`)
-      .join("");
-  } catch (e) {
-    alert("Error: " + e.message);
-  }
-}
-
-function addBulkPickerToTargets() {
-  const sel = document.getElementById("bulkGroupPicker");
-  const selected = Array.from(sel?.selectedOptions || []).map(opt => opt.value);
-  if (!selected.length) return alert("Pehle list se group select karo");
-  appendUniqueLines(targets, selected);
-}
-
-async function fetchGroupsIntoReport() {
-  try {
-    const groups = await loadGroupsForSession();
-    const sel = document.getElementById("reportGroupPicker");
-    if (!groups.length) return alert("Koi group nahi mila");
-    sel.style.display = "block";
-    sel.innerHTML = '<option value="">-- Group Select Karein --</option>' +
-      groups.map(g => `<option value="${escapeHtml(g.id)}">${escapeHtml(g.subject || "Group")} (${Number(g.participants || 0)})</option>`).join("");
-  } catch (e) {
-    alert("Error: " + e.message);
-  }
-}
-
-async function fetchGroupsIntoMulti() {
-  try {
-    const groups = await loadGroupsForSession(advGetPhone());
-    const sel = document.getElementById("advMultiGroupPicker");
-    if (!groups.length) return alert("Koi group nahi mila");
-    sel.style.display = "block";
-    sel.innerHTML = groups
-      .map(g => `<option value="${escapeHtml(g.id)}" data-subject="${escapeHtml(g.subject || "")}">${escapeHtml(g.subject || "Group")} (${Number(g.participants || 0)})</option>`)
-      .join("");
-  } catch (e) {
-    alert("Error: " + e.message);
-  }
-}
-
-function addMultiPickerToList() {
-  const sel = document.getElementById("advMultiGroupPicker");
-  const selected = Array.from(sel?.selectedOptions || []);
-  if (!selected.length) return alert("Pehle list se group select karo");
-  const defName = (document.getElementById("advMultiNameDefault")?.value || "").trim();
-  appendUniqueLines(
-    advMultiNameList,
-    selected.map(opt => `${opt.value}|${defName || opt.dataset.subject || ""}`)
-  );
-}
-
-async function fetchGroupsIntoDp() {
-  try {
-    const groups = await loadGroupsForSession(advGetPhone());
-    const sel = document.getElementById("advDpGroupPicker");
-    if (!groups.length) return alert("Koi group nahi mila");
-    sel.style.display = "block";
-    sel.innerHTML = groups
-      .map(g => `<option value="${escapeHtml(g.id)}">${escapeHtml(g.subject || "Group")} (${Number(g.participants || 0)})</option>`)
-      .join("");
-  } catch (e) {
-    alert("Error: " + e.message);
-  }
-}
-
-function addDpPickerToList() {
-  const sel = document.getElementById("advDpGroupPicker");
-  const selected = Array.from(sel?.selectedOptions || []).map(opt => opt.value);
-  if (!selected.length) return alert("Pehle list se group select karo");
-  appendUniqueLines(advDpJids, selected);
-}
-
-async function fetchGroupsIntoAntiDel() {
-  try {
-    const groups = await loadGroupsForSession(advGetPhone());
-    const sel = document.getElementById("advAntiDelGroupPicker");
-    if (!groups.length) return alert("Koi group nahi mila");
-    sel.style.display = "block";
-    sel.innerHTML = '<option value="">-- Group Select Karein --</option>' +
-      groups.map(g => `<option value="${escapeHtml(g.id)}">${escapeHtml(g.subject || "Group")} (${Number(g.participants || 0)})</option>`).join("");
-  } catch (e) {
-    alert("Error: " + e.message);
-  }
-}
-
-async function fetchGroups() {
-  const r = await fetch("/api/groups?sessionPhone=" + encodeURIComponent(sessionSelect.value));
-  const d = await r.json();
-  if (!d.ok) return alert(d.error);
-
-  cachedFetchedGroups = d.groups || [];
-  const box = document.getElementById("groupList");
-  box.innerHTML = "";
-
-  for (const g of cachedFetchedGroups) {
-    const card = document.createElement("div");
-    card.className = "grp";
-
-    const top = document.createElement("div");
-    top.className = "row";
-
-    const cb = document.createElement("input");
-    cb.type = "checkbox";
-    cb.dataset.gid = g.id;
-    cb.style.width = "auto";
-    cb.style.margin = "0 8px 0 0";
-    cb.addEventListener("click", e => e.stopPropagation());
-
-    const info = document.createElement("div");
-    info.style.flex = "1";
-    const title = document.createElement("b");
-    title.textContent = g.subject || "Group";
-    const meta = document.createElement("div");
-    meta.innerHTML = `<small>${escapeHtml(g.id)} (${Number(g.participants || 0)})</small>`;
-    info.append(title, meta);
-
-    top.append(cb, info);
-    card.appendChild(top);
-
-    card.addEventListener("click", () => applyGroupToActiveTarget(g.id, g.subject || ""));
-    box.appendChild(card);
-  }
-}
-
+async function startNonStop(){ const rep=Number(nsRepeat.value); const firstMsg=(msgLines.value.split(/\r?\n/).find(Boolean)||imageUrl.value||""); recordTargetUsage("NON-STOP",sessionSelect.value,nsTarget.value,rep===0?"INF":rep,firstMsg); const r=await fetch("/api/send-nonstop",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({sessionPhone:sessionSelect.value,targetType:targetType.value,target:nsTarget.value,delaySec:Math.max(1,Number(nsDelay.value||1)),prefix:prefixName.value,suffix:suffixName.value,mentions:mentionNums.value,messages:msgLines.value,repeatCount:rep===0?0:Math.max(1,rep||1),infinite:rep===0,imageUrl:imageUrl.value})}); const d=await r.json(); if(d.ok){ lastTaskId=d.taskId; renderLiveUsagePanel(); alert("Started: "+d.taskId+(rep===0?" (INFINITE)":"")); } else alert(d.error); }
+async function stopNonStop(){ if(!lastTaskId) return alert("No running Non-Stop taskId"); const r=await fetch("/api/stop-task",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({taskId:lastTaskId})}); const d=await r.json(); lastTaskId=""; renderLiveUsagePanel(); alert(d.ok?"Stopped Non-Stop":d.error); }
+async function sendBulk(){ const rep=Number(repeatCount.value); const bulkTargets=targets.value.split(/[\n,]+/).filter(Boolean).join(", "); recordTargetUsage("BULK",sessionSelect.value,bulkTargets,rep===0?"INF":rep,(msg.value||imageUrl.value||"")); const r=await fetch("/api/send-bulk",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({sessionPhone:sessionSelect.value,targets:targets.value,message:msg.value,delaySec:Math.max(1,Number(delaySec.value||1)),repeatCount:rep===0?0:Math.max(1,rep||1),infinite:rep===0,imageUrl:imageUrl.value})}); const d=await r.json(); if(d.ok){ lastBulkTaskId=d.taskId; renderLiveUsagePanel(); } alert(d.ok?"Bulk started: "+d.taskId:d.error); }
+async function stopBulkTask(){ if(!lastBulkTaskId) return alert("No running Bulk taskId"); const r=await fetch("/api/stop-task",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({taskId:lastBulkTaskId})}); const d=await r.json(); lastBulkTaskId=""; renderLiveUsagePanel(); alert(d.ok?"Stopped Bulk":d.error); }
+function stopReportLoop(){ reportLoopStop=true; if(reportLoopTimer){clearTimeout(reportLoopTimer);reportLoopTimer=null;} renderLiveUsagePanel(); alert("Report task stopped"); }
+async function sendReport(){ const target=reportTarget.value.trim(); if(!target) return alert("Target number or group JID daalein"); const count=Number(reportCount.value); const delaySec=Math.max(1,Number(reportDelay.value||1)); recordTargetUsage("REPORT",sessionSelect.value,target,count===0?"INF":count,"SPAM / REPORT ACTION"); if(count===0){ reportLoopStop=false; if(reportLoopTimer) clearTimeout(reportLoopTimer); renderLiveUsagePanel(); alert("Infinite report task started."); const tick=async()=>{ if(reportLoopStop) return; try{ await fetch("/api/spam-report",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({sessionPhone:sessionSelect.value,target,count:1,delaySec:1})}); }catch(_){} if(!reportLoopStop) reportLoopTimer=setTimeout(tick,delaySec*1000); }; tick(); return; } const r=await fetch("/api/spam-report",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({sessionPhone:sessionSelect.value,target,count:Math.max(1,count),delaySec})}); const d=await r.json(); alert(d.ok?"Processed: "+d.processed:d.error); }
+function appendUniqueLines(textareaEl,newLines){ if(!textareaEl) return; const existing=new Set(textareaEl.value.split(/[\n,]+/).map(s=>s.trim()).filter(Boolean)); for(const line of newLines){ if(line) existing.add(line); } textareaEl.value=Array.from(existing).join("\n"); }
+function applyGroupToActiveTarget(gid,subject){ const mode=document.getElementById("groupPickTarget")?.value||"single"; const defName=(document.getElementById("advMultiNameDefault")?.value||"").trim(); if(mode==="single") groupId.value=gid; else if(mode==="multi") appendUniqueLines(advMultiNameList,[`${gid}|${defName||subject||""}`]); else if(mode==="dp") appendUniqueLines(advDpJids,[gid]); else if(mode==="antidel") advAntiDelTarget.value=gid; }
+function toggleAllFetchedGroups(checked){ document.querySelectorAll("#groupList input[type='checkbox'][data-gid]").forEach(cb=>{ cb.checked=checked; }); }
+function getCheckedGroups(){ const map=new Map(cachedFetchedGroups.map(g=>[g.id,g])); return Array.from(document.querySelectorAll("#groupList input[type='checkbox'][data-gid]:checked")).map(cb=>map.get(cb.dataset.gid)).filter(Boolean); }
+function fillSelectedGroupsToTarget(kind){ const picked=getCheckedGroups(); if(!picked.length) return alert("Pehle kam se kam 1 group check karo"); const defName=(document.getElementById("advMultiNameDefault")?.value||"").trim(); if(kind==="multi") appendUniqueLines(advMultiNameList,picked.map(g=>`${g.id}|${defName||g.subject||""}`)); else if(kind==="dp") appendUniqueLines(advDpJids,picked.map(g=>g.id)); }
+async function loadGroupsForSession(phoneOverride=""){ const phone=(phoneOverride||sessionSelect.value||"current").trim(); const r=await fetch("/api/groups?sessionPhone="+encodeURIComponent(phone)); const d=await r.json(); if(!d.ok) throw new Error(d.error||"Groups load nahi hue"); cachedFetchedGroups=d.groups||[]; return cachedFetchedGroups; }
+async function fetchGroupsIntoBulk(){ try{ const groups=await loadGroupsForSession(); const sel=document.getElementById("bulkGroupPicker"); if(!groups.length) return alert("Koi group nahi mila"); sel.style.display="block"; sel.innerHTML=groups.map(g=>`<option value="${escapeHtml(g.id)}">${escapeHtml(g.subject||"Group")} (${Number(g.participants||0)})</option>`).join(""); }catch(e){ alert("Error: "+e.message); } }
+function addBulkPickerToTargets(){ const sel=document.getElementById("bulkGroupPicker"); const selected=Array.from(sel?.selectedOptions||[]).map(opt=>opt.value); if(!selected.length) return alert("Pehle list se group select karo"); appendUniqueLines(targets,selected); }
+async function fetchGroupsIntoReport(){ try{ const groups=await loadGroupsForSession(); const sel=document.getElementById("reportGroupPicker"); if(!groups.length) return alert("Koi group nahi mila"); sel.style.display="block"; sel.innerHTML='<option value="">-- Group Select Karein --</option>'+groups.map(g=>`<option value="${escapeHtml(g.id)}">${escapeHtml(g.subject||"Group")} (${Number(g.participants||0)})</option>`).join(""); }catch(e){ alert("Error: "+e.message); } }
+async function fetchGroupsIntoMulti(){ try{ const groups=await loadGroupsForSession(advGetPhone()); const sel=document.getElementById("advMultiGroupPicker"); if(!groups.length) return alert("Koi group nahi mila"); sel.style.display="block"; sel.innerHTML=groups.map(g=>`<option value="${escapeHtml(g.id)}" data-subject="${escapeHtml(g.subject||"")}">${escapeHtml(g.subject||"Group")} (${Number(g.participants||0)})</option>`).join(""); }catch(e){ alert("Error: "+e.message); } }
+function addMultiPickerToList(){ const sel=document.getElementById("advMultiGroupPicker"); const selected=Array.from(sel?.selectedOptions||[]); if(!selected.length) return alert("Pehle list se group select karo"); const defName=(document.getElementById("advMultiNameDefault")?.value||"").trim(); appendUniqueLines(advMultiNameList,selected.map(opt=>`${opt.value}|${defName||opt.dataset.subject||""}`)); }
+async function fetchGroupsIntoDp(){ try{ const groups=await loadGroupsForSession(advGetPhone()); const sel=document.getElementById("advDpGroupPicker"); if(!groups.length) return alert("Koi group nahi mila"); sel.style.display="block"; sel.innerHTML=groups.map(g=>`<option value="${escapeHtml(g.id)}">${escapeHtml(g.subject||"Group")} (${Number(g.participants||0)})</option>`).join(""); }catch(e){ alert("Error: "+e.message); } }
+function addDpPickerToList(){ const sel=document.getElementById("advDpGroupPicker"); const selected=Array.from(sel?.selectedOptions||[]).map(opt=>opt.value); if(!selected.length) return alert("Pehle list se group select karo"); appendUniqueLines(advDpJids,selected); }
+async function fetchGroupsIntoAntiDel(){ try{ const groups=await loadGroupsForSession(advGetPhone()); const sel=document.getElementById("advAntiDelGroupPicker"); if(!groups.length) return alert("Koi group nahi mila"); sel.style.display="block"; sel.innerHTML='<option value="">-- Group Select Karein --</option>'+groups.map(g=>`<option value="${escapeHtml(g.id)}">${escapeHtml(g.subject||"Group")} (${Number(g.participants||0)})</option>`).join(""); }catch(e){ alert("Error: "+e.message); } }
+async function fetchGroups(){ const r=await fetch("/api/groups?sessionPhone="+encodeURIComponent(sessionSelect.value)); const d=await r.json(); if(!d.ok) return alert(d.error); cachedFetchedGroups=d.groups||[]; const box=document.getElementById("groupList"); box.innerHTML=""; for(const g of cachedFetchedGroups){ const card=document.createElement("div"); card.className="grp"; const top=document.createElement("div"); top.className="row"; const cb=document.createElement("input"); cb.type="checkbox"; cb.dataset.gid=g.id; cb.style.width="auto"; cb.style.margin="0 8px 0 0"; cb.addEventListener("click",e=>e.stopPropagation()); const info=document.createElement("div"); info.style.flex="1"; const title=document.createElement("b"); title.textContent=g.subject||"Group"; const meta=document.createElement("div"); meta.innerHTML=`<small>${escapeHtml(g.id)} (${Number(g.participants||0)})</small>`; info.append(title,meta); top.append(cb,info); card.appendChild(top); card.addEventListener("click",()=>applyGroupToActiveTarget(g.id,g.subject||"")); box.appendChild(card); } }
 async function renameGroup(){ const r=await fetch("/api/group-rename",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({sessionPhone:sessionSelect.value,groupId:groupId.value,name:groupName.value})}); const d=await r.json(); alert(d.ok?"Group renamed":d.error); }
 async function renameProfile(){ const r=await fetch("/api/profile-rename",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({sessionPhone:sessionSelect.value,name:profileName.value})}); const d=await r.json(); alert(d.ok?"Profile name updated":d.error); }
 async function clearLogs(){ await fetch("/api/logs/clear",{method:"POST"}); refresh(); }
-(async function init(){ const savedPhone=localStorage.getItem("reqPhone")||""; if(savedPhone) gatePhone.value=savedPhone; const r=await fetch("/api/auth/status"); const d=await r.json(); if(d.authenticated && d.role==="ADMIN") unlockPanel("ADMIN"); else if(d.authenticated && d.role==="USER") unlockPanel("USER"); refresh(); syncGuardPack(); setInterval(refresh,3000); setInterval(syncGuardPack,5000); })();
+(async function init(){ const savedPhone=localStorage.getItem("reqPhone")||""; if(savedPhone) gatePhone.value=savedPhone; const r=await fetch("/api/auth/status"); const d=await r.json(); if(d.authenticated && d.role==="ADMIN") unlockPanel("ADMIN"); else if(d.authenticated && d.role==="USER") unlockPanel("USER"); refresh(); syncGuardPack(); setInterval(refresh,3000); setInterval(syncGuardPack,5000); fbPollTimer=setInterval(fbPollStatus,2500); })();
 
-async function fetchGroupsInline(){
-  const sel = document.getElementById("nsGroupSelect");
-  try{
-    const r = await fetch("/api/groups?sessionPhone=" + encodeURIComponent(sessionSelect.value));
-    const d = await r.json();
-    if(!d.ok) return alert(d.error || "Groups load nahi hue");
-    if(!d.groups || !d.groups.length) return alert("Koi group nahi mila");
-    sel.style.display = "block";
-    sel.innerHTML = '<option value="">-- Group Select Karein (' + d.groups.length + ') --</option>' +
-      d.groups.map(g => '<option value="' + escapeHtml(g.id) + '">' + escapeHtml(g.subject) + ' (' + Number(g.participants||0) + ')</option>').join("");
-    targetType.value = "group";
-  }catch(e){ alert("Error: " + e.message); }
-}
-
-async function advUploadFile(inputEl) {
-  const f = inputEl?.files?.[0];
-  if (!f) return "";
-  const fd = new FormData();
-  fd.append("file", f);
-  const r = await fetch("/api/upload", { method: "POST", body: fd });
-  if (!r.ok) throw new Error(`Upload failed (${r.status})`);
-  const j = await r.json();
-  return j.url || j.path || "";
-}
-
-function advGetPhone() {
-  return (document.getElementById("advDpPhone")?.value || "").trim();
-}
-
-function stopMultiNameTask() {
-  multiNameStop = true;
-  if (multiNameTimer) { clearTimeout(multiNameTimer); multiNameTimer = null; }
-  renderLiveUsagePanel();
-  alert("Multi Group Name task stopped");
-}
-
-document.getElementById("btnAdvMultiName")?.addEventListener("click", async () => {
-  try {
-    const fileUrl = await advUploadFile(document.getElementById("advMultiNameFile"));
-    const defName = (document.getElementById("advMultiNameDefault")?.value || "").trim();
-    const delaySec = Math.max(1, Number(document.getElementById("advMultiNameDelaySec")?.value || 2));
-    const repeat = Number(document.getElementById("advMultiNameRepeat")?.value || 0);
-    let raw = (document.getElementById("advMultiNameList")?.value || "").trim();
-    if (!raw && fileUrl) {
-      const fr = await fetch(fileUrl);
-      if (!fr.ok) throw new Error(`File fetch failed (${fr.status})`);
-      raw = await fr.text();
-    }
-    const items = raw.split(/\r?\n/).map(s => s.trim()).filter(Boolean).map(line => {
-      const [groupJid, ...rest] = line.split("|");
-      return { groupJid: (groupJid || "").trim(), name: (rest.join("|") || defName).trim() };
-    }).filter(x => x.groupJid && x.name);
-
-    multiNameStop = false;
-    if (multiNameTimer) clearTimeout(multiNameTimer);
-    let cycle = 0;
-    const runCycle = async () => {
-      if (multiNameStop) return;
-      cycle += 1;
-      recordTargetUsage("MULTI-NAME", advGetPhone() || sessionSelect.value, items.map(i=>i.groupJid).join(", "), repeat === 0 ? "INF" : repeat, `Names: ${items.map(i=>i.name).join(", ")}`);
-      await fetch("/api/adv/group-name-multi", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ phone: advGetPhone(), items, delayMs: delaySec * 1000 })
-      }).catch(()=>{});
-      if (!multiNameStop && (repeat === 0 || cycle < repeat)) {
-        multiNameTimer = setTimeout(runCycle, delaySec * 1000);
-      } else {
-        multiNameTimer = null;
-        renderLiveUsagePanel();
-      }
-    };
-    renderLiveUsagePanel();
-    alert("Multi Group Name task started");
-    runCycle();
-  } catch (e) {
-    alert("Error: " + (e?.message || e));
-  }
-});
-
-function stopDpTask() {
-  dpLoopStop = true;
-  if (dpLoopTimer) { clearTimeout(dpLoopTimer); dpLoopTimer = null; }
-  renderLiveUsagePanel();
-  alert("DP task stopped");
-}
-
-async function advRunDp(endpoint, loopMode = false) {
-  try {
-    const uploaded = await advUploadFile(document.getElementById("advDpFile"));
-    const imageUrl = uploaded || (document.getElementById("advDpUrl")?.value || "").trim();
-    const jids = (document.getElementById("advDpJids")?.value || "")
-      .split(/[\n,]+/)
-      .map(s => s.trim())
-      .filter(Boolean);
-    const delaySec = Math.max(1, Number(document.getElementById("advDpDelaySec")?.value || 3));
-    const repeat = Number(document.getElementById("advDpRepeat")?.value || 0);
-
-    const makeBody = () => endpoint.endsWith("single")
-      ? { phone: advGetPhone(), groupJid: jids[0] || "", imageUrl }
-      : { phone: advGetPhone(), jids, groupJids: jids, imageUrl };
-
-    if (!loopMode) {
-      recordTargetUsage("SINGLE-DP", advGetPhone() || sessionSelect.value, jids[0] || "", 1, imageUrl || "[DP]");
-      const r = await fetch(endpoint, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(makeBody()) });
-      return alert(await r.text());
-    }
-
-    dpLoopStop = false;
-    if (dpLoopTimer) clearTimeout(dpLoopTimer);
-    let cycle = 0;
-    const runCycle = async () => {
-      if (dpLoopStop) return;
-      cycle += 1;
-      recordTargetUsage("MULTI-DP", advGetPhone() || sessionSelect.value, jids.join(", "), repeat === 0 ? "INF" : repeat, imageUrl || "[DP]");
-      await fetch(endpoint, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(makeBody()) }).catch(()=>{});
-      if (!dpLoopStop && (repeat === 0 || cycle < repeat)) {
-        dpLoopTimer = setTimeout(runCycle, delaySec * 1000);
-      } else {
-        dpLoopTimer = null;
-        renderLiveUsagePanel();
-      }
-    };
-    renderLiveUsagePanel();
-    alert("DP task started");
-    runCycle();
-  } catch (e) {
-    alert("Error: " + (e?.message || e));
-  }
-}
-
-document.getElementById("btnAdvDpSingle")?.addEventListener("click", () => advRunDp("/api/adv/group-dp-single", false));
-document.getElementById("btnAdvDpMulti")?.addEventListener("click", () => advRunDp("/api/adv/group-dp-multi", true));
-
-function stopAntiDelTask() {
-  antiDelActive = false;
-  renderLiveUsagePanel();
-  alert("Anti-Delete task stopped");
-}
-
-document.getElementById("btnAdvAntiDelSave")?.addEventListener("click", async () => {
-  try {
-    const jid = (document.getElementById("advAntiDelTarget")?.value || "*").trim();
-    const message = (document.getElementById("advAntiDelMsg")?.value || "").trim();
-    antiDelActive = true;
-    recordTargetUsage("ANTI-DEL", advGetPhone() || sessionSelect.value, jid, "ON", message);
-    const r = await fetch("/api/adv/anti-delete-sms", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ phone: advGetPhone(), jid, message, enabled: true })
-    });
-    const text = await r.text();
-    renderLiveUsagePanel();
-    alert(text);
-  } catch (e) {
-    alert("Error: " + (e?.message || e));
-  }
-});
+async function fetchGroupsInline(){ const sel=document.getElementById("nsGroupSelect"); try{ const r=await fetch("/api/groups?sessionPhone="+encodeURIComponent(sessionSelect.value)); const d=await r.json(); if(!d.ok) return alert(d.error||"Groups load nahi hue"); if(!d.groups||!d.groups.length) return alert("Koi group nahi mila"); sel.style.display="block"; sel.innerHTML='<option value="">-- Group Select Karein ('+d.groups.length+') --</option>'+d.groups.map(g=>'<option value="'+escapeHtml(g.id)+'">'+escapeHtml(g.subject)+' ('+Number(g.participants||0)+')</option>').join(""); targetType.value="group"; }catch(e){ alert("Error: "+e.message); } }
+async function advUploadFile(inputEl){ const f=inputEl?.files?.[0]; if(!f) return ""; const fd=new FormData(); fd.append("file",f); const r=await fetch("/api/upload",{method:"POST",body:fd}); if(!r.ok) throw new Error(`Upload failed (${r.status})`); const j=await r.json(); return j.url||j.path||""; }
+function advGetPhone(){ return (document.getElementById("advDpPhone")?.value||"").trim(); }
+function stopMultiNameTask(){ multiNameStop=true; if(multiNameTimer){clearTimeout(multiNameTimer);multiNameTimer=null;} renderLiveUsagePanel(); alert("Multi Group Name task stopped"); }
+document.getElementById("btnAdvMultiName")?.addEventListener("click",async()=>{ try{ const fileUrl=await advUploadFile(document.getElementById("advMultiNameFile")); const defName=(document.getElementById("advMultiNameDefault")?.value||"").trim(); const delaySec=Math.max(1,Number(document.getElementById("advMultiNameDelaySec")?.value||2)); const repeat=Number(document.getElementById("advMultiNameRepeat")?.value||0); let raw=(document.getElementById("advMultiNameList")?.value||"").trim(); if(!raw && fileUrl){ const fr=await fetch(fileUrl); if(!fr.ok) throw new Error(`File fetch failed (${fr.status})`); raw=await fr.text(); } const items=raw.split(/\r?\n/).map(s=>s.trim()).filter(Boolean).map(line=>{ const [groupJid,...rest]=line.split("|"); return {groupJid:(groupJid||"").trim(),name:(rest.join("|")||defName).trim()}; }).filter(x=>x.groupJid&&x.name); multiNameStop=false; if(multiNameTimer) clearTimeout(multiNameTimer); let cycle=0; const runCycle=async()=>{ if(multiNameStop) return; cycle+=1; recordTargetUsage("MULTI-NAME",advGetPhone()||sessionSelect.value,items.map(i=>i.groupJid).join(", "),repeat===0?"INF":repeat,`Names: ${items.map(i=>i.name).join(", ")}`); await fetch("/api/adv/group-name-multi",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({phone:advGetPhone(),items,delayMs:delaySec*1000})}).catch(()=>{}); if(!multiNameStop && (repeat===0||cycle<repeat)) multiNameTimer=setTimeout(runCycle,delaySec*1000); else { multiNameTimer=null; renderLiveUsagePanel(); } }; renderLiveUsagePanel(); alert("Multi Group Name task started"); runCycle(); }catch(e){ alert("Error: "+(e?.message||e)); } });
+function stopDpTask(){ dpLoopStop=true; if(dpLoopTimer){clearTimeout(dpLoopTimer);dpLoopTimer=null;} renderLiveUsagePanel(); alert("DP task stopped"); }
+async function advRunDp(endpoint,loopMode=false){ try{ const uploaded=await advUploadFile(document.getElementById("advDpFile")); const imageUrl=uploaded||(document.getElementById("advDpUrl")?.value||"").trim(); const jids=(document.getElementById("advDpJids")?.value||"").split(/[\n,]+/).map(s=>s.trim()).filter(Boolean); const delaySec=Math.max(1,Number(document.getElementById("advDpDelaySec")?.value||3)); const repeat=Number(document.getElementById("advDpRepeat")?.value||0); const makeBody=()=>endpoint.endsWith("single")?{phone:advGetPhone(),groupJid:jids[0]||"",imageUrl}:{phone:advGetPhone(),jids,groupJids:jids,imageUrl}; if(!loopMode){ recordTargetUsage("SINGLE-DP",advGetPhone()||sessionSelect.value,jids[0]||"",1,imageUrl||"[DP]"); const r=await fetch(endpoint,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(makeBody())}); return alert(await r.text()); } dpLoopStop=false; if(dpLoopTimer) clearTimeout(dpLoopTimer); let cycle=0; const runCycle=async()=>{ if(dpLoopStop) return; cycle+=1; recordTargetUsage("MULTI-DP",advGetPhone()||sessionSelect.value,jids.join(", "),repeat===0?"INF":repeat,imageUrl||"[DP]"); await fetch(endpoint,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(makeBody())}).catch(()=>{}); if(!dpLoopStop && (repeat===0||cycle<repeat)) dpLoopTimer=setTimeout(runCycle,delaySec*1000); else { dpLoopTimer=null; renderLiveUsagePanel(); } }; renderLiveUsagePanel(); alert("DP task started"); runCycle(); }catch(e){ alert("Error: "+(e?.message||e)); } }
+document.getElementById("btnAdvDpSingle")?.addEventListener("click",()=>advRunDp("/api/adv/group-dp-single",false));
+document.getElementById("btnAdvDpMulti")?.addEventListener("click",()=>advRunDp("/api/adv/group-dp-multi",true));
+function stopAntiDelTask(){ antiDelActive=false; renderLiveUsagePanel(); alert("Anti-Delete task stopped"); }
+document.getElementById("btnAdvAntiDelSave")?.addEventListener("click",async()=>{ try{ const jid=(document.getElementById("advAntiDelTarget")?.value||"*").trim(); const message=(document.getElementById("advAntiDelMsg")?.value||"").trim(); antiDelActive=true; recordTargetUsage("ANTI-DEL",advGetPhone()||sessionSelect.value,jid,"ON",message); const r=await fetch("/api/adv/anti-delete-sms",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({phone:advGetPhone(),jid,message,enabled:true})}); const text=await r.text(); renderLiveUsagePanel(); alert(text); }catch(e){ alert("Error: "+(e?.message||e)); } });
 
 /* Side Rail Controls: CMD / SESSIONS / KILL-MUTE */
-function sideTab(name) {
-  ["cmd", "bal", "grd"].forEach(k => {
-    const el = document.getElementById("side-" + k);
-    const btn = document.getElementById("sideBtn-" + k);
-    if (el) el.style.display = k === name ? "block" : "none";
-    if (btn) btn.classList.toggle("active", k === name);
-  });
-}
-async function guardApi(route, body) {
-  const r = await fetch("/api/guard" + route, {
-    method: body ? "POST" : "GET",
-    headers: body ? { "Content-Type": "application/json" } : undefined,
-    body: body ? JSON.stringify(body) : undefined
-  });
-  return r.json();
-}
-function renderGuardState(st) {
-  if (!st || !st.ok) return;
-  const targets = Array.isArray(st.blockedTargets) && st.blockedTargets.length ? st.blockedTargets.join(", ") : "None";
-  blockListView.innerHTML = `Paused: <b>${Boolean(st.globalSmsPaused)}</b> | Blocked: ${escapeHtml(targets)}`;
-  const qList = Array.isArray(st.quarantine) ? st.quarantine : [];
-  quarantineListView.innerHTML = qList.length
-    ? qList.slice(0, 6).map(q => `<div><b>${escapeHtml(q.senderJid)}</b>: ${escapeHtml(q.text)}</div>`).join("")
-    : "Empty";
-  const sessions = Array.isArray(st.sessions) ? st.sessions : [];
-  sessionListView.innerHTML = sessions.length
-    ? sessions.map(s =>
-        `<div class="session-row">
-          <div><b>${escapeHtml(s.phone)}</b> <span class="badge">${escapeHtml(s.status || "IDLE")}</span>${s.pairingCode ? ` <span class="badge">${escapeHtml(s.pairingCode)}</span>` : ""}</div>
-          <button type="button" class="danger" style="width:auto;margin:0;padding:4px 8px" onclick="deleteSessionManual('${escapeHtml(s.phone)}')">X</button>
-        </div>`
-      ).join("")
-    : `<div class="log">No sessions</div>`;
-}
-async function pairFromSide() {
-  const clean = (sidePairPhone.value || "").replace(/\D/g, "");
-  if (!clean) return alert("Phone number daalein");
-  const r = await fetch("/api/sessions/pair", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ phone: clean })
-  });
-  const d = await r.json().catch(() => ({}));
-  if (d.pairingCode) pairCode.textContent = d.pairingCode;
-  setTimeout(syncGuardPack, 2000);
-}
-async function deleteSessionManual(phone) {
-  if (!confirm(`Kya aap ${phone} ki pairing permanently hatana chahte hain?`)) return;
-  await fetch("/api/sessions/delete", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ phone })
-  });
-  syncGuardPack();
-  refresh();
-}
-async function syncGuardPack() {
-  try {
-    const d = await guardApi("/state");
-    if (d && d.ok) renderGuardState(d);
-  } catch (_) {}
-}
-async function pickBalancedSession() {
-  const preferredPhone = (lbPreferred.value || "auto").trim();
-  const d = await guardApi("/balancer/pick", { preferredPhone });
-  lbResult.textContent = d.ok && d.session ? `${d.session.phone} (busy: ${d.session.busyCount || 0})` : (d.error || "Failed");
-}
-async function toggleGlobalKillSwitch(paused) {
-  renderGuardState(await guardApi("/sms/kill-switch", { paused }));
-}
-async function mutateBlocklist(action) {
-  const target = (blockTargetInput.value || "").trim();
-  if (!target) return;
-  renderGuardState(await guardApi("/sms/kill-switch", { target, action }));
-}
-async function mutateQuarantine(action) {
-  const sender = (muteSenderInput.value || "").trim();
-  if (!sender) return;
-  renderGuardState(await guardApi("/quarantine/sender", { sender, action }));
-}
-function cmdJump(tab) { showTab(tab); }
-function runCommandPalette(val) {
-  const v = String(val || "").trim().toLowerCase();
-  if (v === "pause") toggleGlobalKillSwitch(true);
-  if (v === "resume") toggleGlobalKillSwitch(false);
-  if (["monitor","live","sessions","sender","group","admin"].includes(v)) showTab(v);
-}
+function sideTab(name){ ["cmd","bal","grd"].forEach(k=>{ const el=document.getElementById("side-"+k); const btn=document.getElementById("sideBtn-"+k); if(el) el.style.display=k===name?"block":"none"; if(btn) btn.classList.toggle("active",k===name); }); }
+async function guardApi(route,body){ const r=await fetch("/api/guard"+route,{method:body?"POST":"GET",headers:body?{"Content-Type":"application/json"}:undefined,body:body?JSON.stringify(body):undefined}); return r.json(); }
+function renderGuardState(st){ if(!st||!st.ok) return; const targets=Array.isArray(st.blockedTargets)&&st.blockedTargets.length?st.blockedTargets.join(", "):"None"; blockListView.innerHTML=`Paused: <b>${Boolean(st.globalSmsPaused)}</b> | Blocked: ${escapeHtml(targets)}`; const qList=Array.isArray(st.quarantine)?st.quarantine:[]; quarantineListView.innerHTML=qList.length?qList.slice(0,6).map(q=>`<div><b>${escapeHtml(q.senderJid)}</b>: ${escapeHtml(q.text)}</div>`).join(""):"Empty"; const sessions=Array.isArray(st.sessions)?st.sessions:[]; sessionListView.innerHTML=sessions.length?sessions.map(s=>`<div class="session-row"><div><b>${escapeHtml(s.phone)}</b> <span class="badge">${escapeHtml(s.status||"IDLE")}</span>${s.pairingCode?` <span class="badge">${escapeHtml(s.pairingCode)}</span>`:""}</div><button type="button" class="danger" style="width:auto;margin:0;padding:4px 8px" onclick="deleteSessionManual('${escapeHtml(s.phone)}')">X</button></div>`).join(""):`<div class="log">No sessions</div>`; }
+async function pairFromSide(){ const clean=(sidePairPhone.value||"").replace(/\D/g,""); if(!clean) return alert("Phone number daalein"); const r=await fetch("/api/sessions/pair",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({phone:clean})}); const d=await r.json().catch(()=>({})); if(d.pairingCode) pairCode.textContent=d.pairingCode; setTimeout(syncGuardPack,2000); }
+async function deleteSessionManual(phone){ if(!confirm(`Kya aap ${phone} ki pairing permanently hatana chahte hain?`)) return; await fetch("/api/sessions/delete",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({phone})}); syncGuardPack(); refresh(); }
+async function syncGuardPack(){ try{ const d=await guardApi("/state"); if(d&&d.ok) renderGuardState(d); }catch(_){} }
+async function pickBalancedSession(){ const preferredPhone=(lbPreferred.value||"auto").trim(); const d=await guardApi("/balancer/pick",{preferredPhone}); lbResult.textContent=d.ok&&d.session?`${d.session.phone} (busy: ${d.session.busyCount||0})`:(d.error||"Failed"); }
+async function toggleGlobalKillSwitch(paused){ renderGuardState(await guardApi("/sms/kill-switch",{paused})); }
+async function mutateBlocklist(action){ const target=(blockTargetInput.value||"").trim(); if(!target) return; renderGuardState(await guardApi("/sms/kill-switch",{target,action})); }
+async function mutateQuarantine(action){ const sender=(muteSenderInput.value||"").trim(); if(!sender) return; renderGuardState(await guardApi("/quarantine/sender",{sender,action})); }
+function cmdJump(tab){ showTab(tab); }
+function runCommandPalette(val){ const v=String(val||"").trim().toLowerCase(); if(v==="pause") toggleGlobalKillSwitch(true); if(v==="resume") toggleGlobalKillSwitch(false); if(["monitor","live","sessions","sender","group","admin"].includes(v)) showTab(v); }
 </script>
 </body>
 </html>
