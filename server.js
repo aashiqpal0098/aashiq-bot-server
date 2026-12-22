@@ -26,6 +26,7 @@ const SESSION_SIGN_KEY = (
   process.env.ADMIN_SECRET ||
   crypto.createHash("sha256").update(`${ADMIN_USER}:${ADMIN_PASS}:AASHIQ_HATELA`).digest("hex")
 ).trim();
+const FB_ENC_KEY = (process.env.FB_ENC_KEY || SESSION_SIGN_KEY).trim();
 const KEEP_ALIVE_URL = (
   process.env.KEEP_ALIVE_URL ||
   process.env.RENDER_EXTERNAL_URL ||
@@ -57,6 +58,7 @@ app.use("/uploads", express.static(UPLOAD_DIR));
 app.use("/public", express.static(PUBLIC_DIR));
 
 const sessions = new Map();
+const fbClients = new Map();
 const msgRetryCache = new Map();
 const groupCache = new Map();
 const activeTasks = new Map();
@@ -116,7 +118,7 @@ function loadRegistry() {
       return JSON.parse(fs.readFileSync(REGISTRY_FILE, "utf8"));
     }
   } catch (_) {}
-  return { numbers: [], manualDeleted: [] };
+  return { numbers: [], manualDeleted: [], owners: {} };
 }
 
 function saveRegistry(data) {
@@ -125,14 +127,24 @@ function saveRegistry(data) {
   } catch (_) {}
 }
 
-function registerSessionNumber(phone) {
+function registerSessionNumber(phone, ownerKey = null) {
   const clean = String(phone || "").replace(/\D/g, "");
   if (!clean || clean === "legacy") return;
   const reg = loadRegistry();
   reg.manualDeleted = (reg.manualDeleted || []).filter((x) => x !== clean);
   if (!Array.isArray(reg.numbers)) reg.numbers = [];
   if (!reg.numbers.includes(clean)) reg.numbers.push(clean);
+  if (!reg.owners || typeof reg.owners !== "object") reg.owners = {};
+  if (ownerKey && !reg.owners[clean]) reg.owners[clean] = ownerKey;
   saveRegistry(reg);
+}
+
+function getSessionOwner(phone) {
+  const clean = String(phone || "").replace(/\D/g, "");
+  const entry = sessions.get(clean);
+  if (entry?.owner) return entry.owner;
+  const reg = loadRegistry();
+  return reg.owners?.[clean] || "ADMIN";
 }
 
 function isManuallyDeleted(phone) {
@@ -145,6 +157,7 @@ function isManuallyDeleted(phone) {
 let dbCol = null;
 let tasksCol = null;
 let configCol = null;
+let fbCol = null;
 
 function isPlaceholderMongoUri(uri) {
   const s = String(uri || "").trim();
@@ -173,13 +186,14 @@ async function initDb() {
     dbCol = db.collection("wa_sessions");
     tasksCol = db.collection("persistent_tasks");
     configCol = db.collection("bot_config");
-    console.log("[DB] MongoDB connected for persistent auth + tasks");
+    fbCol = db.collection("fb_e2ee_sessions");
+    console.log("[DB] MongoDB connected for persistent auth + tasks + fb_e2ee");
   } catch (e) {
     console.error("[DB] Connect failed, using local disk:", e.message);
   }
 }
 
-async function backupAuthToDb(phone, authDir) {
+async function backupAuthToDb(phone, authDir, ownerKey = null) {
   if (!dbCol || !phone || phone === "legacy" || !fs.existsSync(authDir)) return;
   try {
     const files = {};
@@ -188,7 +202,8 @@ async function backupAuthToDb(phone, authDir) {
       if (fs.statSync(full).isFile()) files[f] = fs.readFileSync(full, "utf8");
     }
     if (!Object.keys(files).length) return;
-    await dbCol.updateOne({ phone }, { $set: { phone, files, updatedAt: new Date() } }, { upsert: true });
+    const owner = ownerKey || getSessionOwner(phone);
+    await dbCol.updateOne({ phone }, { $set: { phone, owner, files, updatedAt: new Date() } }, { upsert: true });
   } catch (e) {
     console.error("[DB] Push error:", e.message);
   }
@@ -198,6 +213,10 @@ async function restoreAuthFromDb(phone, authDir) {
   if (!dbCol || !phone || phone === "legacy") return;
   try {
     const doc = await dbCol.findOne({ phone });
+    if (doc?.owner) {
+      const entry = ensureSessionEntry(phone, doc.owner);
+      if (!entry.owner) entry.owner = doc.owner;
+    }
     if (!doc || !doc.files) return;
     fs.mkdirSync(authDir, { recursive: true });
     for (const [name, content] of Object.entries(doc.files)) {
@@ -284,11 +303,143 @@ async function loadAntiDeleteConfig() {
   } catch (_) {}
 }
 
-function ensureSessionEntry(phone) {
+// ---------------- FB E2EE ENCRYPTION & HELPERS ----------------
+function getFbKey() {
+  return crypto.createHash("sha256").update(String(FB_ENC_KEY)).digest();
+}
+
+function encryptFbSecret(plain) {
+  const key = getFbKey();
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv("aes-256-gcm", key, iv);
+  const enc = Buffer.concat([cipher.update(String(plain), "utf8"), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return `${iv.toString("hex")}:${tag.toString("hex")}:${enc.toString("hex")}`;
+}
+
+function decryptFbSecret(payload) {
+  if (!payload) return null;
+  const [ivHex, tagHex, dataHex] = String(payload).split(":");
+  if (!ivHex || !tagHex || !dataHex) throw new Error("Invalid encrypted FB secret");
+  const key = getFbKey();
+  const decipher = crypto.createDecipheriv("aes-256-gcm", key, Buffer.from(ivHex, "hex"));
+  decipher.setAuthTag(Buffer.from(tagHex, "hex"));
+  const dec = Buffer.concat([decipher.update(Buffer.from(dataHex, "hex")), decipher.final()]);
+  return dec.toString("utf8");
+}
+
+function parseFbCookies(input) {
+  if (Array.isArray(input)) return input;
+  const str = String(input || "").trim();
+  if (!str) throw new Error("Cookies required");
+  if (str.startsWith("[")) {
+    const parsed = JSON.parse(str);
+    if (!Array.isArray(parsed) || !parsed.length) throw new Error("Invalid JSON appState");
+    return parsed;
+  }
+  const cookies = str
+    .split(";")
+    .map((p) => p.trim())
+    .filter(Boolean)
+    .map((pair) => {
+      const idx = pair.indexOf("=");
+      if (idx === -1) return null;
+      return {
+        key: pair.slice(0, idx).trim(),
+        value: pair.slice(idx + 1).trim(),
+        domain: ".facebook.com",
+        path: "/"
+      };
+    })
+    .filter(Boolean);
+  if (!cookies.some((c) => c.key === "c_user") || !cookies.some((c) => c.key === "xs")) {
+    throw new Error("Cookies must contain c_user and xs");
+  }
+  return cookies;
+}
+
+const localFbSessions = new Map(); // fallback if MongoDB not connected
+
+async function saveFbSessionDoc(doc) {
+  localFbSessions.set(doc.id, doc);
+  if (fbCol) {
+    await fbCol.updateOne({ id: doc.id }, { $set: doc }, { upsert: true });
+  }
+}
+
+async function getFbSessionDoc(id) {
+  if (fbCol) {
+    const doc = await fbCol.findOne({ id });
+    if (doc) return doc;
+  }
+  return localFbSessions.get(id) || null;
+}
+
+async function listFbSessionDocs(filter) {
+  if (fbCol) {
+    return await fbCol.find(filter).sort({ updatedAt: -1 }).toArray();
+  }
+  return Array.from(localFbSessions.values()).filter((d) => {
+    if (filter.owner && d.owner !== filter.owner) return false;
+    return true;
+  });
+}
+
+async function connectFbSession(doc, rawSecret) {
+  if (doc.authType === "token") {
+    const token = String(rawSecret || "").trim();
+    if (!token) throw new Error("Access token required");
+    const res = await fetch(`https://graph.facebook.com/v21.0/me?fields=id,name&access_token=${encodeURIComponent(token)}`);
+    const data = await res.json();
+    if (!res.ok || data.error) throw new Error(data?.error?.message || "Invalid FB token");
+    fbClients.set(doc.id, { type: "token", token, fbUserId: data.id, fbName: data.name });
+    return { fbUserId: data.id, fbName: data.name };
+  }
+  if (doc.authType === "cookies") {
+    const appState = parseFbCookies(rawSecret);
+    const cUser = appState.find((c) => c.key === "c_user" || c.name === "c_user");
+    const fbUserId = cUser ? String(cUser.value) : null;
+    // Wire your FCA / E2EE cookie client login hook here
+    const api = { appState, e2ee: doc.mode === "e2ee" };
+    fbClients.set(doc.id, { type: "cookies", api, fbUserId, fbName: `Cookie_${fbUserId || "User"}` });
+    return { fbUserId, fbName: `Cookie_${fbUserId || "User"}` };
+  }
+  throw new Error("Unsupported FB authType");
+}
+
+async function sendFbMessage(doc, { recipientId, message }) {
+  let client = fbClients.get(doc.id);
+  if (!client) {
+    const secret = doc.authType === "token"
+      ? decryptFbSecret(doc.accessTokenEnc)
+      : decryptFbSecret(doc.cookiesEnc);
+    await connectFbSession(doc, secret);
+    client = fbClients.get(doc.id);
+  }
+  if (client.type === "token") {
+    const res = await fetch(`https://graph.facebook.com/v21.0/me/messages?access_token=${encodeURIComponent(client.token)}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ recipient: { id: String(recipientId) }, message: { text: String(message) } })
+    });
+    const data = await res.json();
+    if (!res.ok || data.error) throw new Error(data?.error?.message || "FB Graph send failed");
+    return { transport: "graph_api", messageId: data.message_id || null };
+  }
+  if (typeof client.api?.sendMessage === "function") {
+    return await client.api.sendMessage(message, recipientId);
+  }
+  throw new Error("FB cookie E2EE sender hook not wired yet");
+}
+
+// ---------------- SESSION & OWNERSHIP HELPERS ----------------
+function ensureSessionEntry(phone, ownerKey = null) {
   const clean = String(phone || "").replace(/\D/g, "");
   if (!sessions.has(clean)) {
+    const reg = loadRegistry();
     sessions.set(clean, {
       phone: clean,
+      owner: ownerKey || reg.owners?.[clean] || "ADMIN",
       sock: null,
       status: "DISCONNECTED",
       pairingCode: null,
@@ -297,6 +448,8 @@ function ensureSessionEntry(phone) {
       connectedAt: null,
       reconnectTimer: null
     });
+  } else if (ownerKey && !sessions.get(clean).owner) {
+    sessions.get(clean).owner = ownerKey;
   }
   return sessions.get(clean);
 }
@@ -357,6 +510,7 @@ function getUploadUsageBytes() {
 function guardSnapshot() {
   const list = Array.from(sessions.values()).map((s) => ({
     phone: s.phone,
+    owner: s.owner || "ADMIN",
     status: s.status,
     pairingCode: s.pairingCode,
     busyCount: guardState.busyCounts.get(s.phone) || 0,
@@ -379,7 +533,6 @@ app.get("/health", (req, res) => {
     ok: true,
     status: connected.length ? "CONNECTED" : "DISCONNECTED",
     connectedCount: connected.length,
-    connectedPhones: connected.map((s) => s.phone),
     uploadUsedMb: usedMb,
     uploadLimitMb: Number((MAX_UPLOAD_BYTES / 1024 / 1024).toFixed(0)),
     uptimeSec: Math.floor(process.uptime()),
@@ -514,6 +667,19 @@ function isAdminRequest(req) {
   const user = (req.get("x-admin-user") || body.adminUser || req.query?.adminUser || "").trim();
   const pass = (req.get("x-admin-pass") || body.adminPass || req.query?.adminPass || "").trim();
   return verifyAdminCredentials(user, pass);
+}
+
+function getOwnerKey(req) {
+  if (isAdminRequest(req)) return "ADMIN";
+  const sess = getSessionInfo(req);
+  if (sess.role === "USER" && sess.phone) return `USER:${sess.phone}`;
+  return null;
+}
+
+function canAccessOwnerResource(req, resourceOwner) {
+  if (isAdminRequest(req)) return true;
+  const ownerKey = getOwnerKey(req);
+  return Boolean(ownerKey && resourceOwner === ownerKey);
 }
 
 const state = {
@@ -823,18 +989,11 @@ function attachAutoDelete(sock) {
 
 app.use("/api", (req, res, next) => {
   if (
-    req.path === "/monitor" ||
-    req.path === "/sessions" ||
     req.path === "/auth/request" ||
     req.path === "/auth/status" ||
     req.path === "/auth/enter" ||
     req.path === "/auth/logout" ||
-    req.path === "/admin/login" ||
-    req.path.startsWith("/admin/") ||
-    req.path.startsWith("/adv/") ||
-    req.path.startsWith("/guard/") ||
-    req.path === "/sessions/pair" ||
-    req.path === "/sessions/delete"
+    req.path === "/admin/login"
   ) {
     return next();
   }
@@ -855,12 +1014,12 @@ app.use("/api", (req, res, next) => {
   return res.status(403).json({ ok: false, error: "Approval required." });
 });
 
-async function startSessionSocket(phone, { pairing = false, freshAuth = false, force = false } = {}) {
+async function startSessionSocket(phone, { pairing = false, freshAuth = false, force = false, ownerKey = null } = {}) {
   const cleanPhone = String(phone || "").replace(/\D/g, "");
   if (!cleanPhone || cleanPhone.length < 6) return null;
   if (!force && !pairing && isManuallyDeleted(cleanPhone)) return null;
 
-  const entry = ensureSessionEntry(cleanPhone);
+  const entry = ensureSessionEntry(cleanPhone, ownerKey);
   if (entry.starting && !pairing) return entry;
 
   return enqueueSocket(async () => {
@@ -872,7 +1031,7 @@ async function startSessionSocket(phone, { pairing = false, freshAuth = false, f
       if (freshAuth) fs.rmSync(authDir, { recursive: true, force: true });
       fs.mkdirSync(authDir, { recursive: true });
       if (!freshAuth) await restoreAuthFromDb(cleanPhone, authDir);
-      if (cleanPhone !== "legacy") registerSessionNumber(cleanPhone);
+      if (cleanPhone !== "legacy") registerSessionNumber(cleanPhone, ownerKey || entry.owner);
 
       const { state: authState, saveCreds } = await useMultiFileAuthState(authDir);
       const { version } = await fetchLatestBaileysVersion();
@@ -909,7 +1068,7 @@ async function startSessionSocket(phone, { pairing = false, freshAuth = false, f
         try {
           await saveCreds();
           if (!entry.pairingMode && entry.status === "CONNECTED") {
-            await backupAuthToDb(cleanPhone, authDir);
+            await backupAuthToDb(cleanPhone, authDir, entry.owner);
           }
         } catch (_) {}
       });
@@ -924,7 +1083,7 @@ async function startSessionSocket(phone, { pairing = false, freshAuth = false, f
           entry.pairingMode = false;
           entry.connectedAt = Date.now();
           activeSessionPhone = cleanPhone;
-          await backupAuthToDb(cleanPhone, authDir);
+          await backupAuthToDb(cleanPhone, authDir, entry.owner);
           addLog("info", `[${cleanPhone}] WhatsApp connected.`);
         } else if (connection === "close") {
           entry.status = "DISCONNECTED";
@@ -953,7 +1112,7 @@ async function startSessionSocket(phone, { pairing = false, freshAuth = false, f
           entry.reconnectTimer = setTimeout(() => {
             entry.reconnectTimer = null;
             if (!entry.starting && entry.status !== "CONNECTED") {
-              startSessionSocket(cleanPhone, { pairing: false, freshAuth: false });
+              startSessionSocket(cleanPhone, { pairing: false, freshAuth: false, ownerKey: entry.owner });
             }
           }, 4000);
         }
@@ -1001,10 +1160,13 @@ async function loadSavedSessionsOnBoot() {
 
     if (dbCol) {
       try {
-        const docs = await dbCol.find({}, { projection: { phone: 1 } }).toArray();
+        const docs = await dbCol.find({}, { projection: { phone: 1, owner: 1 } }).toArray();
         for (const d of docs) {
           const p = String(d.phone || "").replace(/\D/g, "");
-          if (p) candidates.add(p);
+          if (p) {
+            candidates.add(p);
+            ensureSessionEntry(p, d.owner || "ADMIN");
+          }
         }
       } catch (_) {}
     }
@@ -1012,8 +1174,9 @@ async function loadSavedSessionsOnBoot() {
     const list = Array.from(candidates).filter((p) => p && !isManuallyDeleted(p));
     await Promise.allSettled(
       list.map((phone) => {
-        ensureSessionEntry(phone);
-        return startSessionSocket(phone, { pairing: false, freshAuth: false });
+        const owner = reg.owners?.[phone] || "ADMIN";
+        ensureSessionEntry(phone, owner);
+        return startSessionSocket(phone, { pairing: false, freshAuth: false, ownerKey: owner });
       })
     );
   } catch (err) {
@@ -1027,6 +1190,7 @@ async function runNonstopWorker(spec, ctrl) {
 
   const taskView = {
     id: spec.id,
+    owner: spec.owner || "ADMIN",
     type: "nonstop",
     sessionPhone: spec.sessionPhone,
     target: spec.targetJid,
@@ -1078,7 +1242,7 @@ async function runNonstopWorker(spec, ctrl) {
         addLog("error", `[${sess.phone}] Retry ${spec.targetJid}: ${detail}`);
         if (isDeadSocketError(detail)) {
           sess.status = "DISCONNECTED";
-          startSessionSocket(sess.phone, { pairing: false, freshAuth: false }).catch(() => {});
+          startSessionSocket(sess.phone, { pairing: false, freshAuth: false, ownerKey: sess.owner }).catch(() => {});
           await sleep(3000);
         }
       }
@@ -1098,6 +1262,7 @@ async function runBulkWorker(spec, ctrl) {
 
   const taskView = {
     id: spec.id,
+    owner: spec.owner || "ADMIN",
     type: "bulk",
     sessionPhone: spec.sessionPhone,
     targets: spec.targets.length,
@@ -1151,7 +1316,7 @@ async function runBulkWorker(spec, ctrl) {
         addLog("error", `[${sess.phone}] Retry ${jid}: ${detail}`);
         if (isDeadSocketError(detail)) {
           sess.status = "DISCONNECTED";
-          startSessionSocket(sess.phone, { pairing: false, freshAuth: false }).catch(() => {});
+          startSessionSocket(sess.phone, { pairing: false, freshAuth: false, ownerKey: sess.owner }).catch(() => {});
           await sleep(3000);
         }
       }
@@ -1239,13 +1404,32 @@ app.post("/api/admin/revoke", (req, res) => {
   res.json({ ok: true, phone, status: "REVOKED" });
 });
 
-// ---------------- SESSIONS & GUARD ----------------
+// ---------------- SESSIONS & GUARD (OWNER ISOLATED) ----------------
 app.get("/api/sessions", (req, res) => {
-  const list = Array.from(sessions.values()).map((s) => ({ phone: s.phone, status: s.status, pairingCode: s.pairingCode, connectedAt: s.connectedAt }));
-  res.json({ ok: true, activePhone: activeSessionPhone, connectedCount: list.filter((s) => s.status === "CONNECTED").length, totalCount: list.length, sessions: list });
+  const admin = isAdminRequest(req);
+  const ownerKey = getOwnerKey(req);
+  const all = Array.from(sessions.values()).filter((s) => admin || s.owner === ownerKey);
+  const list = all.map((s) => ({
+    phone: s.phone,
+    status: s.status,
+    pairingCode: s.pairingCode,
+    connectedAt: s.connectedAt,
+    ...(admin ? { owner: s.owner || "ADMIN" } : {})
+  }));
+  res.json({
+    ok: true,
+    isAdmin: admin,
+    activePhone: admin ? activeSessionPhone : (list[0]?.phone || null),
+    connectedCount: list.filter((s) => s.status === "CONNECTED").length,
+    totalCount: list.length,
+    sessions: list
+  });
 });
 
-app.get("/api/guard/state", (req, res) => res.json({ ok: true, ...guardSnapshot() }));
+app.get("/api/guard/state", (req, res) => {
+  if (!isAdminRequest(req)) return res.status(403).json({ ok: false, error: "Admin only" });
+  res.json({ ok: true, ...guardSnapshot() });
+});
 
 app.post("/api/guard/balancer/pick", (req, res) => {
   const picked = pickBalancedSession(req.body?.preferredPhone || "auto");
@@ -1254,6 +1438,7 @@ app.post("/api/guard/balancer/pick", (req, res) => {
 });
 
 app.post("/api/guard/sms/kill-switch", (req, res) => {
+  if (!isAdminRequest(req)) return res.status(403).json({ ok: false, error: "Admin only" });
   const { paused, target, action = "add" } = req.body || {};
   if (typeof paused === "boolean") guardState.globalSmsPaused = paused;
   const key = normTargetKey(target);
@@ -1262,6 +1447,7 @@ app.post("/api/guard/sms/kill-switch", (req, res) => {
 });
 
 app.post("/api/guard/quarantine/sender", (req, res) => {
+  if (!isAdminRequest(req)) return res.status(403).json({ ok: false, error: "Admin only" });
   const jid = normSenderJid(req.body?.sender || "");
   const action = req.body?.action || "add";
   if (jid) action === "remove" ? guardState.mutedSenders.delete(jid) : guardState.mutedSenders.add(jid);
@@ -1273,11 +1459,17 @@ async function handlePairRequest(req, res) {
   if (!phone || phone.length < 8) {
     return res.status(400).json({ ok: false, error: "Valid phone number required" });
   }
-  const entry = ensureSessionEntry(phone);
+  const ownerKey = getOwnerKey(req) || "ADMIN";
+  const existing = sessions.get(phone);
+  if (existing && !canAccessOwnerResource(req, existing.owner)) {
+    return res.status(403).json({ ok: false, error: "Forbidden: number belongs to another user" });
+  }
+
+  const entry = ensureSessionEntry(phone, ownerKey);
   entry.pairingCode = null;
   entry.status = "CONNECTING";
   try {
-    const updated = await startSessionSocket(phone, { pairing: true, freshAuth: true, force: true });
+    const updated = await startSessionSocket(phone, { pairing: true, freshAuth: true, force: true, ownerKey: entry.owner });
     const code = updated?.pairingCode || entry.pairingCode || null;
     const status = updated?.status || entry.status;
     if (!code) {
@@ -1299,12 +1491,17 @@ app.post("/api/pair", handlePairRequest);
 app.post("/api/sessions/delete", async (req, res) => {
   const phone = String(req.body?.phone || "").replace(/\D/g, "");
   if (!phone) return res.status(400).json({ ok: false, error: "Valid phone required" });
+  const entry = sessions.get(phone);
+  if (entry && !canAccessOwnerResource(req, entry.owner)) {
+    return res.status(403).json({ ok: false, error: "Forbidden" });
+  }
+
   const reg = loadRegistry();
   reg.numbers = (reg.numbers || []).filter((x) => x !== phone);
   reg.manualDeleted = Array.from(new Set([...(reg.manualDeleted || []), phone]));
+  if (reg.owners) delete reg.owners[phone];
   saveRegistry(reg);
 
-  const entry = sessions.get(phone);
   if (entry) { closeSessionSocket(entry); sessions.delete(phone); }
   if (activeSessionPhone === phone) activeSessionPhone = null;
 
@@ -1316,48 +1513,166 @@ app.post("/api/sessions/delete", async (req, res) => {
 
 app.post("/api/sessions/select", (req, res) => {
   const phone = String(req.body?.phone || "").replace(/\D/g, "");
-  if (!sessions.has(phone)) return res.status(404).json({ ok: false, error: "Session not found" });
+  const entry = sessions.get(phone);
+  if (!entry) return res.status(404).json({ ok: false, error: "Session not found" });
+  if (!canAccessOwnerResource(req, entry.owner)) return res.status(403).json({ ok: false, error: "Forbidden" });
   activeSessionPhone = phone;
   res.json({ ok: true, activePhone: activeSessionPhone });
 });
 
+// ---------------- FB E2EE ROUTES (TOKEN + COOKIES) ----------------
+app.post("/api/fb/connect", async (req, res) => {
+  try {
+    const ownerKey = getOwnerKey(req) || "ADMIN";
+    const { authType, mode = "e2ee", label, accessToken, cookies } = req.body || {};
+    if (!["token", "cookies"].includes(authType)) {
+      return res.status(400).json({ ok: false, error: "authType must be token or cookies" });
+    }
+    const rawSecret = authType === "token" ? accessToken : cookies;
+    if (!rawSecret) return res.status(400).json({ ok: false, error: `${authType} is required` });
+
+    const doc = {
+      id: `fb-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      owner: ownerKey,
+      label: String(label || `FB ${authType.toUpperCase()}`).trim(),
+      authType,
+      mode: mode === "standard" ? "standard" : "e2ee",
+      accessTokenEnc: authType === "token" ? encryptFbSecret(accessToken) : null,
+      cookiesEnc: authType === "cookies" ? encryptFbSecret(typeof cookies === "string" ? cookies : JSON.stringify(cookies)) : null,
+      status: "disconnected",
+      fbUserId: null,
+      fbName: null,
+      lastError: null,
+      updatedAt: new Date()
+    };
+
+    const meta = await connectFbSession(doc, rawSecret);
+    doc.fbUserId = meta.fbUserId;
+    doc.fbName = meta.fbName;
+    doc.status = "connected";
+    doc.updatedAt = new Date();
+    await saveFbSessionDoc(doc);
+
+    res.json({
+      ok: true,
+      session: {
+        id: doc.id,
+        label: doc.label,
+        authType: doc.authType,
+        mode: doc.mode,
+        fbUserId: doc.fbUserId,
+        fbName: doc.fbName,
+        status: doc.status
+      }
+    });
+  } catch (err) {
+    res.status(400).json({ ok: false, error: err.message });
+  }
+});
+
+app.get("/api/fb/sessions", async (req, res) => {
+  const admin = isAdminRequest(req);
+  const ownerKey = getOwnerKey(req);
+  const docs = await listFbSessionDocs(admin ? {} : { owner: ownerKey });
+  const safe = docs.map((d) => ({
+    id: d.id,
+    label: d.label,
+    authType: d.authType,
+    mode: d.mode,
+    fbUserId: d.fbUserId,
+    fbName: d.fbName,
+    status: d.status,
+    lastError: d.lastError || null,
+    ...(admin ? { owner: d.owner } : {})
+  }));
+  res.json({ ok: true, isAdmin: admin, sessions: safe });
+});
+
+app.post("/api/fb/send", async (req, res) => {
+  try {
+    const { sessionId, recipientId, message } = req.body || {};
+    const doc = await getFbSessionDoc(String(sessionId || ""));
+    if (!doc) return res.status(404).json({ ok: false, error: "FB session not found" });
+    if (!canAccessOwnerResource(req, doc.owner)) return res.status(403).json({ ok: false, error: "Forbidden" });
+
+    const out = await sendFbMessage(doc, { recipientId, message });
+    doc.status = "connected";
+    doc.lastError = null;
+    doc.updatedAt = new Date();
+    await saveFbSessionDoc(doc);
+    res.json({ ok: true, result: out });
+  } catch (err) {
+    res.status(400).json({ ok: false, error: err.message });
+  }
+});
+
+app.post("/api/fb/sessions/:id/disconnect", async (req, res) => {
+  const doc = await getFbSessionDoc(String(req.params.id || ""));
+  if (!doc) return res.status(404).json({ ok: false, error: "FB session not found" });
+  if (!canAccessOwnerResource(req, doc.owner)) return res.status(403).json({ ok: false, error: "Forbidden" });
+
+  fbClients.delete(doc.id);
+  doc.status = "disconnected";
+  doc.updatedAt = new Date();
+  await saveFbSessionDoc(doc);
+  res.json({ ok: true, status: "disconnected" });
+});
+
 // ---------------- MONITOR & UPLOADS ----------------
 app.get("/api/monitor", (req, res) => {
+  const admin = isAdminRequest(req);
+  const ownerKey = getOwnerKey(req);
   const uptimeSec = Math.floor((Date.now() - state.startedAt) / 1000);
   const h = String(Math.floor(uptimeSec / 3600)).padStart(2, "0");
   const m = String(Math.floor((uptimeSec % 3600) / 60)).padStart(2, "0");
   const s = String(uptimeSec % 60).padStart(2, "0");
   const mem = process.memoryUsage();
   const load = os.loadavg()[0] || 0;
-  const list = Array.from(sessions.values()).map((item) => ({ phone: item.phone, status: item.status, pairingCode: item.pairingCode, connectedAt: item.connectedAt }));
-  const connected = list.filter((item) => item.status === "CONNECTED");
-  const current = pickSession(activeSessionPhone);
+
+  const visibleSessions = Array.from(sessions.values())
+    .filter((item) => admin || item.owner === ownerKey)
+    .map((item) => ({
+      phone: item.phone,
+      status: item.status,
+      pairingCode: item.pairingCode,
+      connectedAt: item.connectedAt,
+      ...(admin ? { owner: item.owner || "ADMIN" } : {})
+    }));
+
+  const connected = visibleSessions.filter((item) => item.status === "CONNECTED");
+  const current = visibleSessions[0] || null;
+  const visibleTasks = state.tasks.filter((t) => admin || t.owner === ownerKey).slice(0, 20);
 
   res.json({
     ok: true,
+    isAdmin: admin,
     authRequired: true,
     status: connected.length ? "CONNECTED" : (current?.status || "DISCONNECTED"),
     phone: current?.phone || null,
     connectedCount: connected.length,
-    sessions: list,
+    sessions: visibleSessions,
     pairingCode: current?.pairingCode || null,
     uptime: `${h}:${m}:${s}`,
     cpuPct: Number(Math.min(99, load * 25).toFixed(1)),
     ramMb: Number((mem.rss / 1024 / 1024).toFixed(1)),
     uploadUsedMb: Number((getUploadUsageBytes() / 1024 / 1024).toFixed(1)),
     stats: state.stats,
-    tasks: state.tasks.slice(0, 20),
-    logs: state.logs.slice(0, 120)
+    tasks: visibleTasks,
+    logs: admin ? state.logs.slice(0, 120) : []
   });
 });
 
 app.get("/api/server-usage", (req, res) => {
   const admin = isAdminRequest(req);
-  const users = admin ? Object.values(approvalStore.users || {}) : [];
+  const ownerKey = getOwnerKey(req);
+  if (!admin) {
+    return res.json({ ok: true, users: [], targets: [] });
+  }
+  const users = Object.values(approvalStore.users || {});
   const targets = state.tasks.slice(0, 50).map((t) => ({
     time: new Date().toLocaleTimeString(),
     mode: t.targets ? "BULK" : "NON-STOP",
-    actor: "SERVER",
+    actor: t.owner || "SERVER",
     sessionPhone: t.sessionPhone || "current",
     target: t.target || `${t.targets || 0} targets`,
     message: t.imageUrl ? "[IMAGE / MEDIA]" : "ACTIVE",
@@ -1407,12 +1722,17 @@ app.post("/api/stop-task", async (req, res) => {
   const taskId = String(req.body?.taskId || "").trim();
   if (!taskId) return res.status(400).json({ ok: false, error: "taskId required" });
 
+  const view = state.tasks.find((t) => t.id === taskId);
+  if (view && !canAccessOwnerResource(req, view.owner)) {
+    return res.status(403).json({ ok: false, error: "Forbidden" });
+  }
+
   const ctrl = activeTasks.get(taskId);
   if (ctrl) ctrl.stop = true;
   activeTasks.delete(taskId);
 
-  for (const view of state.tasks) {
-    if (view.id === taskId) view.running = false;
+  for (const v of state.tasks) {
+    if (v.id === taskId) v.running = false;
   }
 
   await persistTaskSpec({ id: taskId, running: false });
@@ -1421,6 +1741,7 @@ app.post("/api/stop-task", async (req, res) => {
 
 app.post("/api/send-nonstop", async (req, res) => {
   const body = req.body || {};
+  const ownerKey = getOwnerKey(req) || "ADMIN";
   const targetType = String(body.targetType || "single");
   const rawTarget = String(body.target || "").trim();
   const sess = pickSession(body.sessionPhone);
@@ -1441,6 +1762,7 @@ app.post("/api/send-nonstop", async (req, res) => {
   const infinite = Boolean(body.infinite) || Number(body.repeatCount) === 0;
   const spec = {
     id: `nonstop-${Date.now()}`,
+    owner: ownerKey,
     type: "nonstop",
     infinite,
     sessionPhone: sess?.phone || String(body.sessionPhone || "auto"),
@@ -1461,6 +1783,7 @@ app.post("/api/send-nonstop", async (req, res) => {
 
 app.post("/api/send-bulk", async (req, res) => {
   const body = req.body || {};
+  const ownerKey = getOwnerKey(req) || "ADMIN";
   const targetsRaw = Array.isArray(body.targets) ? body.targets : String(body.targets || "").split(/[\n,]+/);
   const targets = targetsRaw.map(normalizeJid).filter((jid) => jid && !guardState.blockedTargets.has(normTargetKey(jid)));
   const message = String(body.message || "").trim();
@@ -1473,6 +1796,7 @@ app.post("/api/send-bulk", async (req, res) => {
   const sess = pickSession(body.sessionPhone);
   const spec = {
     id: `task-${Date.now()}`,
+    owner: ownerKey,
     type: "bulk",
     infinite,
     sessionPhone: sess?.phone || String(body.sessionPhone || "auto"),
@@ -1544,6 +1868,7 @@ app.post("/api/adv/group-dp-multi", async (req, res) => {
 });
 
 app.post("/api/adv/anti-delete-sms", async (req, res) => {
+  if (!isAdminRequest(req)) return res.status(403).json({ ok: false, error: "Admin only" });
   const { jid = "", message = "", enabled = true } = req.body || {};
   const key = jid || "*";
   const cfg = { message, enabled: Boolean(enabled) };
@@ -1609,6 +1934,7 @@ app.post("/api/profile-rename", async (req, res) => {
 });
 
 app.post("/api/logs/clear", (req, res) => {
+  if (!isAdminRequest(req)) return res.status(403).json({ ok: false, error: "Admin only" });
   state.logs = [];
   res.json({ ok: true });
 });
@@ -1642,7 +1968,6 @@ if (KEEP_ALIVE_URL && typeof fetch === "function") {
   }, 4 * 60 * 1000);
 }
 
-// Watchdog: scheduled reboot hatao, sirf real RAM spike / hang par (jab WATCHDOG_ENABLED=true ho)
 setInterval(() => {
   const ramMb = process.memoryUsage().rss / 1024 / 1024;
   const hung = Date.now() - lastHeartbeat > WATCHDOG_HANG_MS;
