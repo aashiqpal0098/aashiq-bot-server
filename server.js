@@ -1519,6 +1519,66 @@ app.post("/api/sessions/select", (req, res) => {
   activeSessionPhone = phone;
   res.json({ ok: true, activePhone: activeSessionPhone });
 });
+async function callFbCookieBridge(path, payload) {
+  const workerUrl = String(process.env.FB_COOKIE_WORKER_URL || "").trim().replace(/\/+$/, "");
+  if (!workerUrl) {
+    throw new Error("FB_COOKIE_WORKER_URL env set nahi hai");
+  }
+
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 15000);
+
+  try {
+    const res = await fetch(`${workerUrl}${path}`, {
+      method: "POST",
+      signal: controller.signal,
+      headers: {
+        "Content-Type": "application/json",
+        ...(process.env.FB_COOKIE_WORKER_SECRET
+          ? { "x-bridge-secret": process.env.FB_COOKIE_WORKER_SECRET }
+          : {})
+      },
+      body: JSON.stringify(payload)
+    });
+
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || data.ok === false) {
+      throw new Error(data.error || `Bridge ${path} failed (${res.status})`);
+    }
+    return data;
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+async function sendFbCookieViaBridge(doc, { recipientId, message }) {
+  const rawCookies = decryptFbSecret(doc.cookiesEnc);
+  return callFbCookieBridge("/send", {
+    sessionId: doc.id,
+    fbUserId: doc.fbUserId || null,
+    cookies: rawCookies,
+    threadId: String(recipientId),
+    message: String(message)
+  });
+}
+
+async function changeFbCookieNicknameViaBridge(doc, { threadId, participantId, nickname }) {
+  const rawCookies = decryptFbSecret(doc.cookiesEnc);
+  return callFbCookieBridge("/nickname", {
+    sessionId: doc.id,
+    fbUserId: doc.fbUserId || null,
+    cookies: rawCookies,
+    threadId: String(threadId),
+    participantId: String(participantId || ""),
+    nickname: String(nickname || "")
+  });
+}
+
+function shouldStopFbTaskOnError(errMessage = "") {
+  return /hook not wired|FB_COOKIE_WORKER_URL|Unsupported post request|OAuthException|Error validating access token/i.test(
+    String(errMessage)
+  );
+}
 
 // ---------------- FB E2EE ROUTES (TOKEN + COOKIES) ----------------
 app.post("/api/fb/connect", async (req, res) => {
